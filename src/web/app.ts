@@ -266,6 +266,7 @@ function showList(): void {
       "header",
       {},
       h("h1", {}, "claude-deck"),
+      h("button", { class: "icon", title: "通知", onclick: () => void showPushSheet() }, "🔔"),
       h("button", { class: "icon", title: "新規", onclick: () => showNewSheet() }, "＋"),
     ),
     h("div", { class: "toolbar" }, search, sortSel),
@@ -425,6 +426,7 @@ function showTerminal(projectId: string): void {
       retry = 0;
       term.reset();
       sendResize();
+      sendVisibility();
     };
     sock.onmessage = (e) => term.write(typeof e.data === "string" ? e.data : "");
     sock.onclose = (e) => {
@@ -566,7 +568,12 @@ function showTerminal(projectId: string): void {
     }, 60);
   }
   const ro = new ResizeObserver(fitSoon);
+  // Tells the server whether this terminal is on screen, so it skips push notifications for it.
+  function sendVisibility(): void {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "v", v: document.visibilityState === "visible" }));
+  }
   const onVisible = () => {
+    sendVisibility();
     if (document.visibilityState === "visible" && (!ws || ws.readyState === WebSocket.CLOSED)) connect();
   };
   document.addEventListener("visibilitychange", onVisible);
@@ -653,6 +660,149 @@ function confirmKill(p: ProjectView): void {
   );
 }
 
+// ---------- Web Push ----------
+function pushSupported(): boolean {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+
+function isIOS(): boolean {
+  return /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function isStandalone(): boolean {
+  return (navigator as Navigator & { standalone?: boolean }).standalone === true || matchMedia("(display-mode: standalone)").matches;
+}
+
+function b64urlToBytes(s: string): Uint8Array {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const bin = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+async function currentSubscription(): Promise<PushSubscription | null> {
+  const reg = await navigator.serviceWorker.getRegistration();
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+
+async function showPushSheet(): Promise<void> {
+  const body = h("div", { class: "push-body" });
+  const s = sheet("通知", body);
+  const line = (t: string) => h("p", { class: "hint" }, t);
+
+  async function render(): Promise<void> {
+    if (!window.isSecureContext) {
+      body.replaceChildren(line("通知は https でしか使えません。tailscale serve の https の URL から開いてください。"));
+      return;
+    }
+    if (!pushSupported()) {
+      body.replaceChildren(
+        line(
+          isIOS() && !isStandalone()
+            ? "iPhone では、Safari の共有から「ホーム画面に追加」して、ホーム画面のアイコンから開いたときだけ通知を使えます（iOS 16.4 以降）。"
+            : "このブラウザはプッシュ通知に対応していません。",
+        ),
+      );
+      return;
+    }
+    if (Notification.permission === "denied") {
+      body.replaceChildren(line("通知が拒否されています。端末の設定でこのアプリの通知を許可してから、もう一度開いてください。"));
+      return;
+    }
+    const sub = await currentSubscription();
+    let registered = false;
+    let count = 0;
+    try {
+      const st = await api<{ subscribed: boolean; count: number }>(`/api/push${sub ? `?endpoint=${encodeURIComponent(sub.endpoint)}` : ""}`);
+      registered = !!sub && st.subscribed;
+      count = st.count;
+    } catch (e) {
+      handleError(e);
+      return;
+    }
+    body.replaceChildren(
+      line(
+        registered
+          ? "この端末に通知が届きます。開いていないプロジェクトが入力待ち・承認待ちになったときに送ります。"
+          : "オンにすると、開いていないプロジェクトが入力待ち・承認待ちになったときにこの端末へ通知します。",
+      ),
+      line(`登録している端末: ${count}`),
+      h(
+        "div",
+        { class: "actions" },
+        registered
+          ? h("button", { onclick: () => void disable() }, "この端末をオフにする")
+          : h("button", { class: "primary", onclick: () => void enable() }, "この端末で通知をオンにする"),
+        registered ? h("button", { onclick: () => void test() }, "テスト通知") : null,
+      ),
+    );
+  }
+
+  async function enable(): Promise<void> {
+    try {
+      // iOS only allows the permission prompt straight from a tap, so ask before any network call.
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        toast("通知が許可されませんでした", "error");
+        return render();
+      }
+      const reg = (await navigator.serviceWorker.getRegistration()) ?? (await navigator.serviceWorker.register("/sw.js"));
+      await navigator.serviceWorker.ready;
+      const { publicKey } = await api<{ publicKey: string }>("/api/push");
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBytes(publicKey) as BufferSource });
+      }
+      await api("/api/push/subscribe", { method: "POST", body: { subscription: sub.toJSON() } });
+      toast("通知をオンにしました");
+    } catch (e) {
+      handleError(e);
+    }
+    await render();
+  }
+
+  async function disable(): Promise<void> {
+    try {
+      const sub = await currentSubscription();
+      if (sub) {
+        await api("/api/push/unsubscribe", { method: "POST", body: { endpoint: sub.endpoint } });
+        await sub.unsubscribe();
+      }
+      toast("この端末の通知をオフにしました");
+    } catch (e) {
+      handleError(e);
+    }
+    await render();
+  }
+
+  async function test(): Promise<void> {
+    try {
+      const sub = await currentSubscription();
+      if (!sub) return render();
+      await api("/api/push/test", { method: "POST", body: { endpoint: sub.endpoint } });
+      toast("送りました。数秒で届くはずです");
+    } catch (e) {
+      handleError(e);
+    }
+  }
+
+  void s;
+  await render();
+}
+
+function setupServiceWorker(): void {
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+  navigator.serviceWorker.register("/sw.js").catch(() => {
+    /* push stays unavailable; everything else works */
+  });
+  navigator.serviceWorker.addEventListener("message", (e: MessageEvent) => {
+    const d = e.data as { type?: string; url?: string } | null;
+    if (d?.type === "open" && typeof d.url === "string" && d.url.startsWith("/")) {
+      const hash = d.url.indexOf("#");
+      location.hash = hash >= 0 ? d.url.slice(hash) : "#/";
+    }
+  });
+}
+
 // ---------- router ----------
 function route(): void {
   const m = location.hash.match(/^#\/p\/(.+)$/);
@@ -669,6 +819,7 @@ async function boot(): Promise<void> {
     return;
   }
   window.onhashchange = route;
+  setupServiceWorker();
   startPolling();
   route();
 }

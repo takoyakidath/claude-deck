@@ -59,6 +59,17 @@ export function stateForHook(e: HookEvent): SessionState | null {
   }
 }
 
+/**
+ * True when a hook moved a session into a state that needs the user: an approval prompt, or
+ * the end of a turn that was running. A fresh session (SessionStart) or a repeat of the same
+ * waiting state does not count.
+ */
+export function needsAttention(prev: SessionState | undefined, next: SessionState | null): boolean {
+  if (next === "waiting_permission") return prev !== "waiting_permission";
+  if (next === "waiting_input") return prev === "working";
+  return false;
+}
+
 /** Seconds since the last output under which a session with no hook data counts as working. */
 const ACTIVE_WINDOW_S = 3;
 /** Seconds of silence after which a "working" hook is treated as finished. */
@@ -106,6 +117,16 @@ export class StateStore {
 
   lastOpened(projectId: string): number {
     return this.persisted.lastOpened[projectId] ?? 0;
+  }
+
+  /** Project id ("host/owner/repo") a session was opened for, if known. */
+  projectOf(session: string): string | undefined {
+    return this.persisted.known[session];
+  }
+
+  /** The last state a hook reported for a session (undefined before any hook). */
+  hookState(session: string): SessionState | undefined {
+    return this.hooks.get(session)?.state;
   }
 
   wasKnown(session: string): boolean {

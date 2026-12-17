@@ -47,7 +47,9 @@ async function main(argv: string[]): Promise<number> {
 async function serve(): Promise<number> {
   const cfg = loadConfig();
   const secrets = loadSecrets(cfg.dataDir);
-  const srv = await startServer(cfg, secrets);
+  // Replaces the list of push service hosts; meant for testing against a local push server.
+  const pushHosts = process.env.CLAUDE_DECK_PUSH_HOSTS?.split(",").map((h) => h.trim()).filter(Boolean);
+  const srv = await startServer(cfg, secrets, { pushHostSuffixes: pushHosts?.length ? pushHosts : undefined });
   const stop = () => {
     // tmux sessions keep running; only the web server stops.
     srv.close().finally(() => process.exit(0));

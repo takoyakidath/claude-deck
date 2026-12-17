@@ -29,6 +29,9 @@ export class Tmux {
           else resolve(stdout);
         },
       );
+      // tmux may exit before reading stdin (most commands never read it). The resulting EPIPE
+      // must not become an unhandled 'error' event, which would crash the whole server.
+      child.stdin?.on("error", () => {});
       child.stdin?.end(input ?? "");
     });
   }

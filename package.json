@@ -19,10 +19,12 @@
   },
   "dependencies": {
     "node-pty": "1.1.0",
+    "web-push": "4.0.0",
     "ws": "8.23.3"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/web-push": "3.6.4",
     "@types/ws": "8.18.1",
     "@xterm/addon-fit": "0.10.0",
     "@xterm/addon-unicode11": "0.8.0",

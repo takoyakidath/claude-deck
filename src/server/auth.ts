@@ -51,7 +51,7 @@ function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
-function writeSecretFile(file: string, content: string): void {
+export function writeSecretFile(file: string, content: string): void {
   ensureDir(path.dirname(file));
   const tmp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, content, { mode: 0o600 });
