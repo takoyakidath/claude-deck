@@ -21,8 +21,12 @@ const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const KEYLEN = 32;
 
+export const MIN_PASSWORD_LENGTH = 12;
+
 export function hashPassword(password: string): string {
-  if (password.length < 8) throw new Error("password must be at least 8 characters");
+  if ([...password].length < MIN_PASSWORD_LENGTH) {
+    throw new Error(`パスワードは ${MIN_PASSWORD_LENGTH} 文字以上にしてください`);
+  }
   const salt = crypto.randomBytes(16);
   const hash = crypto.scryptSync(password, salt, KEYLEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
   return ["scrypt", SCRYPT_N, SCRYPT_R, SCRYPT_P, salt.toString("base64"), hash.toString("base64")].join("$");
@@ -96,6 +100,18 @@ export function setPassword(dataDir: string, password: string): void {
   writeSecretFile(auth, JSON.stringify(next, null, 2) + "\n");
 }
 
+/**
+ * Replaces the cookie secret only, keeping the password. Every issued cookie stops working.
+ * Returns the new secret so a running server can swap it in without a restart.
+ */
+export function rotateCookieSecret(dataDir: string): Buffer {
+  const { auth } = authPaths(dataDir);
+  const current = readAuthFile(auth);
+  const secret = crypto.randomBytes(32);
+  writeSecretFile(auth, JSON.stringify({ ...current, cookieSecret: secret.toString("base64") }, null, 2) + "\n");
+  return secret;
+}
+
 /** Loads secrets, creating the cookie secret and hook token on first run. */
 export function loadSecrets(dataDir: string, env: NodeJS.ProcessEnv = process.env): Secrets {
   const paths = authPaths(dataDir);
@@ -157,7 +173,12 @@ export function safeEqualString(a: string, b: string): boolean {
   return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
-/** Failed-login throttle. Behind tailscale serve every request comes from 127.0.0.1, so it is global. */
+/**
+ * Failed-login throttle. Behind tailscale serve every request comes from 127.0.0.1, so it is global.
+ * After 5 failures each further failure doubles the lockout: 1s, 2s, 4s ... capped at 15 minutes.
+ */
+export const LOGIN_LOCK_MAX_MS = 15 * 60_000;
+
 export class LoginThrottle {
   private failures = 0;
   private lockedUntil = 0;
@@ -167,7 +188,7 @@ export class LoginThrottle {
   fail(now = Date.now()): void {
     this.failures += 1;
     if (this.failures >= 5) {
-      const delay = Math.min(60_000, 1000 * 2 ** (this.failures - 5));
+      const delay = Math.min(LOGIN_LOCK_MAX_MS, 1000 * 2 ** Math.min(this.failures - 5, 30));
       this.lockedUntil = now + delay;
     }
   }

@@ -49,12 +49,14 @@ npm run build
 ./bin/claude-deck set-password
 ```
 
-- 8文字以上。パスワードは **scrypt でハッシュ化**して `~/.config/claude-deck/auth.json`（権限 600）に保存されます。平文はどこにも残りません
+- 12文字以上。パスワードは **scrypt でハッシュ化**して `~/.config/claude-deck/auth.json`（権限 600）に保存されます。平文はどこにも残りません
 - 同じファイルにクッキー署名用のランダムな鍵が入ります。パスワードを変えると鍵も作り直され、ログイン中のブラウザはすべてログアウトされます
 - hooks 用のトークンは `~/.config/claude-deck/hook-token`（権限 600）に自動で作られます
 - 環境変数で渡したい場合は `CLAUDE_DECK_PASSWORD_HASH` にハッシュ文字列（`auth.json` の `passwordHash` と同じ形式）を入れてください
 - これらのファイルが他のユーザーから読める権限だと、サーバーは起動を拒否します
-- ログインは 30 日有効（`sessionTtlSeconds` で変更可）。5回続けて失敗すると、失敗のたびに待ち時間が延びます（最大60秒）
+- 以前の版（8文字以上）で決めた短いパスワードもそのまま使えますが、12文字以上に作り直すことをおすすめします（作り直すと全端末がログアウトされます）
+- ログインは 7 日有効（`sessionTtlSeconds` で変更可）。5回続けて失敗すると、失敗のたびに待ち時間が倍になります（1秒、2秒、4秒…最大15分）。この待ちは全体で共通なので、だれかが総当たりしている間は自分も待たされます
+- 一覧画面の 🔑 から「この端末からログアウト」と「すべての端末からログアウト」ができます。後者はクッキー署名の鍵だけを作り直すので、パスワードは変わらず、ほかの端末のログインと開いているターミナルがすべて切れます。スマホをなくしたときに使ってください
 
 認証情報はリポジトリには一切入りません。
 
@@ -94,6 +96,24 @@ iPhone の Safari でその URL を開き、共有 →「ホーム画面に追�
 Windows の localhost から WSL のサーバーに届かない場合は、`%UserProfile%\.wslconfig` に `networkingMode=mirrored` を入れてください（[deploy/windows/wslconfig.example](deploy/windows/wslconfig.example)）。
 
 ログインや操作で「bad origin」と出たら、ブラウザのアドレス欄の URL（例 `https://mypc.example-tailnet.ts.net`）を `allowedOrigins` に足してください（下の設定）。
+
+### Tailscale のアカウントで絞る（任意・既定はオフ）
+
+tailnet の中のだれでもログイン画面までは来られます。自分の Tailscale アカウントからだけ受け付けたいときは、`allowedTailscaleUsers` にログイン名を入れます。
+
+```json
+{ "allowedTailscaleUsers": ["you@github"] }
+```
+
+- tailscale serve は、tailnet の人の端末から来たリクエストに `Tailscale-User-Login` ヘッダーを付けて渡します。claude-deck はこのヘッダーがリストに入っていないと、ログイン画面も含めて 403 を返します（大文字小文字は区別しません）
+- ログイン名は Tailscale の管理画面の Users に出ている名前です（例 `you@github`、`you@gmail.com`）
+- オンにすると、PC から `http://127.0.0.1:8787` を直接開いても 403 になります（ヘッダーが無いため）。PC からも `https://<PC名>.<tailnet名>.ts.net/` を使ってください
+- タグを付けた端末や、ほかの tailnet から共有された端末からのリクエストにはヘッダーが付かないので入れません
+- hooks の受け口（`/api/hook`）はトークンで守っているので、この制限の対象外です
+- 同じ PC の中で動くプログラムはヘッダーを偽造できます。これはほかの端末・ほかの人を締め出すためのもので、PC の中の防御ではありません
+- **未確認**：実際の tailscale serve がこのヘッダーを付けること、付ける名前の形は手元で確かめていません。オンにして 403 になったら、サーバーのログに「refused: Tailscale login not in allowedTailscaleUsers」と出ます。いったん `[]` に戻せば元どおりです
+
+さらに固くするなら、Tailscale の管理画面のアクセス制御（ACL）で、この PC の 443 番ポートに自分の端末だけが届くようにしてください。これは claude-deck の外の設定です。
 
 ## 常駐化（PC を再起動しても自動で戻す）
 
@@ -179,7 +199,8 @@ Claude が返事を終えたとき（入力待ち）と、承認を求めたと�
 | `allowRemoteBind` | `CLAUDE_DECK_ALLOW_REMOTE_BIND` | `false` | |
 | `allowedOrigins` | `CLAUDE_DECK_ALLOWED_ORIGINS`（カンマ区切り） | `[]` | 例 `["https://mypc.example-tailnet.ts.net"]` |
 | `secureCookie` | | `auto` | `auto` は X-Forwarded-Proto が https の時だけ Secure を付ける（`always` / `never` も可） |
-| `sessionTtlSeconds` | | `2592000` | ログインの有効期間 |
+| `allowedTailscaleUsers` | `CLAUDE_DECK_ALLOWED_TAILSCALE_USERS`（カンマ区切り） | `[]`（オフ） | 入ってよい Tailscale のログイン名。上の「Tailscale のアカウントで絞る」 |
+| `sessionTtlSeconds` | `CLAUDE_DECK_SESSION_TTL_SECONDS` | `604800`（7日） | ログインの有効期間（60 以上） |
 | `pollIntervalMs` | | `2000` | tmux の状態を見る間隔 |
 | `pushSubject` | `CLAUDE_DECK_PUSH_SUBJECT` | `mailto:claude-deck@example.com` | 配信サーバーに伝える連絡先（`mailto:` か `https://`） |
 | `pushIncludeMessage` | `CLAUDE_DECK_PUSH_INCLUDE_MESSAGE` | `true` | 通知に Claude の返事の1行目を入れる |
@@ -199,7 +220,10 @@ Claude が返事を終えたとき（入力待ち）と、承認を求めたと�
 ## 安全のためにしていること
 
 - 既定で 127.0.0.1 だけで待ち受け。外へは tailscale serve が tailnet の中だけに出す
-- パスワードは scrypt、クッキーは HMAC 署名・HttpOnly・SameSite=Strict（https なら Secure）
+- パスワードは scrypt（12文字以上）、クッキーは HMAC 署名・HttpOnly・SameSite=Strict（https なら Secure）、有効期間 7 日
+- ログインの失敗が続くと最大 15 分待たせる
+- 「すべての端末からログアウト」で、発行済みのクッキーをまとめて無効にできる
+- 任意で、Tailscale のログイン名で入れる人を絞れる
 - 状態を変える API と WebSocket は Origin を確認（よそのページからの操作を拒否）
 - hooks の受け口は別のトークンが必要
 - clone できる URL は https / ssh / `git@host:` / `owner/repo` だけ（`ext::` や `file://` などは拒否）。`git clone -- <url>` でオプションとして解釈されないようにしている
@@ -215,5 +239,5 @@ npm test     # build してから、本物の tmux と偽の claude で結合テ
 
 ## 確認できていること / できていないこと
 
-- 確認済み（Linux コンテナ、tmux、Node 22）：ログイン、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
-- **未確認**：Windows / WSL2 での常駐化の手順、Tailscale serve 越しの接続（Origin・Host の扱いを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き
+- 確認済み（Linux コンテナ、tmux、Node 22）：ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
+- **未確認**：Windows / WSL2 での常駐化の手順、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き

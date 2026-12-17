@@ -24,6 +24,12 @@ export interface Config {
   secureCookie: "auto" | "always" | "never";
   /** Extra Origins allowed for API/WebSocket calls, e.g. "https://mypc.tailnet.ts.net". */
   allowedOrigins: string[];
+  /**
+   * Tailscale logins (e.g. "alice@github") allowed in. Empty means the check is off.
+   * When set, every request except the hook endpoint needs a matching Tailscale-User-Login header,
+   * which only tailscale serve adds; direct requests to 127.0.0.1 are refused.
+   */
+  allowedTailscaleUsers: string[];
   /** Seconds a login stays valid. */
   sessionTtlSeconds: number;
   /** State poll interval in milliseconds. */
@@ -75,7 +81,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowRemoteBind: false,
     secureCookie: "auto",
     allowedOrigins: [],
-    sessionTtlSeconds: 30 * 24 * 3600,
+    allowedTailscaleUsers: [],
+    sessionTtlSeconds: 7 * 24 * 3600,
     pollIntervalMs: 2000,
     pushSubject: "mailto:claude-deck@example.com",
     pushIncludeMessage: true,
@@ -93,6 +100,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (remote !== undefined) cfg.allowRemoteBind = remote;
   if (env.CLAUDE_DECK_ALLOWED_ORIGINS) {
     cfg.allowedOrigins = env.CLAUDE_DECK_ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  if (env.CLAUDE_DECK_ALLOWED_TAILSCALE_USERS !== undefined) {
+    cfg.allowedTailscaleUsers = env.CLAUDE_DECK_ALLOWED_TAILSCALE_USERS.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  if (!Array.isArray(cfg.allowedTailscaleUsers)) throw new Error("allowedTailscaleUsers must be an array");
+  cfg.allowedTailscaleUsers = cfg.allowedTailscaleUsers.map((u) => String(u).trim().toLowerCase()).filter(Boolean);
+  if (env.CLAUDE_DECK_SESSION_TTL_SECONDS) cfg.sessionTtlSeconds = Number(env.CLAUDE_DECK_SESSION_TTL_SECONDS);
+  if (!Number.isInteger(cfg.sessionTtlSeconds) || cfg.sessionTtlSeconds < 60) {
+    throw new Error(`invalid sessionTtlSeconds: ${cfg.sessionTtlSeconds}`);
   }
   if (env.CLAUDE_DECK_PUSH_SUBJECT) cfg.pushSubject = env.CLAUDE_DECK_PUSH_SUBJECT;
   const inc = envBool(env.CLAUDE_DECK_PUSH_INCLUDE_MESSAGE);
