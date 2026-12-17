@@ -267,6 +267,7 @@ function showList(): void {
       {},
       h("h1", {}, "claude-deck"),
       h("button", { class: "icon", title: "通知", onclick: () => void showPushSheet() }, "🔔"),
+      h("button", { class: "icon", title: "ログイン", onclick: () => showAccountSheet() }, "🔑"),
       h("button", { class: "icon", title: "新規", onclick: () => showNewSheet() }, "＋"),
     ),
     h("div", { class: "toolbar" }, search, sortSel),
@@ -431,6 +432,10 @@ function showTerminal(projectId: string): void {
     sock.onmessage = (e) => term.write(typeof e.data === "string" ? e.data : "");
     sock.onclose = (e) => {
       if (ws !== sock || closed) return;
+      if (e.code === 4401) {
+        showLogin();
+        return;
+      }
       if (e.code === 4404) {
         term.write("\r\n\x1b[33m[セッションがありません]\x1b[0m\r\n");
         return;
@@ -682,6 +687,32 @@ function b64urlToBytes(s: string): Uint8Array {
 async function currentSubscription(): Promise<PushSubscription | null> {
   const reg = await navigator.serviceWorker.getRegistration();
   return reg ? reg.pushManager.getSubscription() : null;
+}
+
+function showAccountSheet(): void {
+  const line = (t: string) => h("p", { class: "hint" }, t);
+  async function logout(all: boolean): Promise<void> {
+    if (all && !confirm("ほかの端末も含めて、すべてログアウトします。開いているターミナルも切れます。よろしいですか？")) return;
+    try {
+      await api(all ? "/api/logout-all" : "/api/logout", { method: "POST" });
+      s.close();
+      toast(all ? "すべての端末をログアウトしました" : "ログアウトしました");
+      showLogin();
+    } catch (e) {
+      handleError(e);
+    }
+  }
+  const s = sheet(
+    "ログイン",
+    line("ログインは一定の日数で切れます（初期設定は 7 日）。"),
+    line("スマホをなくしたときや、ほかの人に見られたかもしれないときは「すべての端末からログアウト」を使ってください。パスワードは変わりません。"),
+    h(
+      "div",
+      { class: "actions" },
+      h("button", { onclick: () => void logout(false) }, "この端末からログアウト"),
+      h("button", { class: "danger", onclick: () => void logout(true) }, "すべての端末からログアウト"),
+    ),
+  );
 }
 
 async function showPushSheet(): Promise<void> {

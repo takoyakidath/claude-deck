@@ -10,6 +10,7 @@ import {
   LoginThrottle,
   issueCookieValue,
   parseCookies,
+  rotateCookieSecret,
   safeEqualString,
   verifyCookieValue,
   verifyPassword,
@@ -54,6 +55,9 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     throw new Error(
       `host=${cfg.host} はループバックではありません。公開は tailscale serve に任せてください。どうしても必要なら allowRemoteBind を true にしてください。`,
     );
+  }
+  if (cfg.allowedTailscaleUsers.length > 0) {
+    log(`Tailscale ログイン制限: ${cfg.allowedTailscaleUsers.join(", ")} 以外は 403（localhost 直アクセスも不可）`);
   }
   if (!isLoopback(cfg.host)) log(`警告: ${cfg.host} で待ち受けます。Tailscale 以外から届かないことを必ず確認してください。`);
 
@@ -110,6 +114,18 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   // ---- helpers ----
   function isAuthed(req: http.IncomingMessage): boolean {
     return verifyCookieValue(secrets.cookieSecret, parseCookies(req.headers.cookie)[COOKIE_NAME]);
+  }
+
+  /**
+   * Optional second gate: only the Tailscale logins in allowedTailscaleUsers get in. tailscale serve
+   * adds Tailscale-User-Login for requests from a person's own device; tagged devices and shared-in
+   * users get no header, and neither do direct requests to 127.0.0.1, so all of those are refused.
+   */
+  function tailscaleUserOk(req: http.IncomingMessage): boolean {
+    if (cfg.allowedTailscaleUsers.length === 0) return true;
+    const raw = req.headers["tailscale-user-login"];
+    const login = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
+    return !!login && cfg.allowedTailscaleUsers.includes(login);
   }
 
   function requestHost(req: http.IncomingMessage): string | undefined {
@@ -253,6 +269,12 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     const url = new URL(req.url ?? "/", "http://x");
     const p = url.pathname;
     const method = req.method ?? "GET";
+    const isHook = p === "/api/hook" && method === "POST";
+
+    if (!isHook && !tailscaleUserOk(req)) {
+      log("refused: Tailscale login not in allowedTailscaleUsers");
+      return send(res, 403, "forbidden");
+    }
 
     if (!p.startsWith("/api/")) {
       if (method !== "GET" && method !== "HEAD") return send(res, 405, "method not allowed");
@@ -261,7 +283,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
 
     // Hook endpoint: local token, no cookie. Behind tailscale serve the remote address is also
     // 127.0.0.1, so the token is what protects it.
-    if (p === "/api/hook" && method === "POST") {
+    if (isHook) {
       const auth = req.headers.authorization ?? "";
       if (!auth.startsWith("Bearer ") || !safeEqualString(auth.slice(7), secrets.hookToken)) {
         return send(res, 401, { error: "unauthorized" });
@@ -304,6 +326,15 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     }
 
     if (!isAuthed(req)) return send(res, 401, { error: "login required" });
+
+    // Logs out every browser: a new cookie secret makes all issued cookies invalid, and open
+    // terminals are closed so nobody keeps a live shell after this.
+    if (p === "/api/logout-all" && method === "POST") {
+      secrets.cookieSecret = rotateCookieSecret(cfg.dataDir);
+      for (const c of wss.clients) c.close(4401, "logged out");
+      log("logged out every browser (cookie secret rotated)");
+      return send(res, 200, { ok: true }, { "Set-Cookie": `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+    }
 
     if (p === "/api/me" && method === "GET") {
       return send(res, 200, { ok: true, defaultOwner: cfg.defaultOwner, defaultHost: cfg.defaultHost, ghqRoot: cfg.ghqRoot });
@@ -427,7 +458,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   server.on("upgrade", (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
     const url = new URL(req.url ?? "/", "http://x");
-    if (url.pathname !== "/ws/term" || !isAuthed(req) || !originOk(req)) {
+    if (url.pathname !== "/ws/term" || !tailscaleUserOk(req) || !isAuthed(req) || !originOk(req)) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
