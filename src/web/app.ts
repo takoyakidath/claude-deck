@@ -1,0 +1,676 @@
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import "@xterm/xterm/css/xterm.css";
+import "./style.css";
+
+type State = "working" | "waiting_permission" | "waiting_input" | "shell" | "none";
+
+interface ProjectView {
+  id: string;
+  host: string;
+  owner: string;
+  repo: string;
+  session: string;
+  state: State;
+  stateSource: "hook" | "poll" | "tmux";
+  stateSince: number;
+  lastMessage: string | null;
+  attached: number;
+  previouslyOpen: boolean;
+  lastOpened: number;
+  modifiedAt: number;
+}
+
+const STATE_LABEL: Record<State, string> = {
+  working: "作業中",
+  waiting_permission: "承認待ち",
+  waiting_input: "入力待ち",
+  shell: "Claude停止",
+  none: "セッションなし",
+};
+
+const isWaiting = (s: State) => s === "waiting_permission" || s === "waiting_input";
+const isTouch = matchMedia("(pointer: coarse)").matches;
+
+// ---------- tiny DOM helper ----------
+type Attrs = Record<string, string | boolean | ((e: Event) => void) | undefined>;
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Attrs = {}, ...children: (Node | string | null | undefined | false)[]): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === false) continue;
+    if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v as EventListener);
+    else if (k === "class") el.className = String(v);
+    else if (v === true) el.setAttribute(k, "");
+    else el.setAttribute(k, String(v));
+  }
+  for (const c of children) if (c !== null && c !== undefined && c !== false) el.append(c);
+  return el;
+}
+
+const app = document.getElementById("app")!;
+
+// ---------- API ----------
+class AuthError extends Error {}
+async function api<T>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
+  const res = await fetch(path, {
+    method: opts.method ?? "GET",
+    headers: opts.body !== undefined ? { "Content-Type": "application/json" } : {},
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    credentials: "same-origin",
+  });
+  if (res.status === 401 && path !== "/api/login") throw new AuthError();
+  const ct = res.headers.get("content-type") ?? "";
+  const data = ct.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) throw new Error((data as { error?: string }).error ?? String(data));
+  return data as T;
+}
+
+function toast(msg: string, kind: "info" | "error" = "info"): void {
+  const t = h("div", { class: `toast ${kind}` }, msg);
+  document.body.append(t);
+  setTimeout(() => t.remove(), 4000);
+}
+
+function handleError(e: unknown): void {
+  if (e instanceof AuthError) {
+    showLogin();
+    return;
+  }
+  toast((e as Error).message, "error");
+}
+
+// ---------- viewport (keeps the key bar above the iOS keyboard) ----------
+function syncViewport(): void {
+  const vv = window.visualViewport;
+  const height = vv ? vv.height : window.innerHeight;
+  document.documentElement.style.setProperty("--vvh", `${height}px`);
+  if (vv) document.documentElement.style.setProperty("--vvtop", `${vv.offsetTop}px`);
+}
+window.visualViewport?.addEventListener("resize", syncViewport);
+window.visualViewport?.addEventListener("scroll", syncViewport);
+window.addEventListener("resize", syncViewport);
+syncViewport();
+
+// ---------- global project poll (drives the list, badges and in-page notices) ----------
+let projects: ProjectView[] = [];
+let me: { defaultOwner: string; defaultHost: string; ghqRoot: string } | null = null;
+let currentSession: string | null = null;
+const listeners = new Set<() => void>();
+let pollTimer: number | undefined;
+
+async function refreshProjects(): Promise<void> {
+  const prev = new Map(projects.map((p) => [p.session, p.state]));
+  const data = await api<{ projects: ProjectView[] }>("/api/projects");
+  projects = data.projects;
+  for (const p of projects) {
+    const before = prev.get(p.session);
+    if (before && !isWaiting(before) && isWaiting(p.state) && p.session !== currentSession) {
+      toast(`${p.repo}: ${STATE_LABEL[p.state]}`);
+    }
+  }
+  const waiting = projects.filter((p) => isWaiting(p.state)).length;
+  document.title = waiting > 0 ? `(${waiting}) claude-deck` : "claude-deck";
+  for (const l of listeners) l();
+}
+
+function startPolling(): void {
+  stopPolling();
+  const tick = () => {
+    if (document.visibilityState === "visible") refreshProjects().catch(handleError);
+  };
+  tick();
+  pollTimer = window.setInterval(tick, 3000);
+}
+function stopPolling(): void {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = undefined;
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && pollTimer) refreshProjects().catch(handleError);
+});
+
+// ---------- views ----------
+let teardown: (() => void) | null = null;
+function mount(view: HTMLElement, cleanup?: () => void): void {
+  teardown?.();
+  teardown = cleanup ?? null;
+  app.replaceChildren(view);
+}
+
+function showLogin(): void {
+  stopPolling();
+  const input = h("input", { type: "password", placeholder: "パスワード", autocomplete: "current-password", required: true });
+  const err = h("p", { class: "error" });
+  const form = h(
+    "form",
+    {
+      class: "login",
+      onsubmit: async (e: Event) => {
+        e.preventDefault();
+        err.textContent = "";
+        try {
+          await api("/api/login", { method: "POST", body: { password: input.value } });
+          await boot();
+        } catch (ex) {
+          err.textContent = (ex as Error).message;
+        }
+      },
+    },
+    h("h1", {}, "claude-deck"),
+    input,
+    h("button", { type: "submit", class: "primary" }, "ログイン"),
+    err,
+  );
+  mount(h("div", { class: "page center" }, form));
+  input.focus();
+}
+
+type SortKey = "recent" | "name";
+type Filter = "all" | "waiting" | "working" | "open";
+const prefs = {
+  get sort(): SortKey {
+    return (localStorage.getItem("deck.sort") as SortKey) ?? "recent";
+  },
+  set sort(v: SortKey) {
+    localStorage.setItem("deck.sort", v);
+  },
+  get filter(): Filter {
+    return (localStorage.getItem("deck.filter") as Filter) ?? "all";
+  },
+  set filter(v: Filter) {
+    localStorage.setItem("deck.filter", v);
+  },
+  get fontSize(): number {
+    return Number(localStorage.getItem("deck.fontSize") ?? (isTouch ? 12 : 14));
+  },
+  set fontSize(v: number) {
+    localStorage.setItem("deck.fontSize", String(v));
+  },
+};
+
+function timeAgo(ms: number): string {
+  if (!ms) return "";
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return "たった今";
+  if (s < 3600) return `${Math.floor(s / 60)}分前`;
+  if (s < 86400) return `${Math.floor(s / 3600)}時間前`;
+  return `${Math.floor(s / 86400)}日前`;
+}
+
+function badge(p: ProjectView): HTMLElement {
+  const label = p.state === "none" && p.previouslyOpen ? "前回あり" : STATE_LABEL[p.state];
+  const guess = p.stateSource === "poll" ? "（推測）" : "";
+  return h("span", { class: `badge s-${p.state}${p.previouslyOpen ? " prev" : ""}`, title: guess }, label + guess);
+}
+
+function showList(): void {
+  const list = h("div", { class: "cards" });
+  const search = h("input", { type: "search", placeholder: "絞り込み", class: "search" });
+  const sortSel = h(
+    "select",
+    { onchange: () => ((prefs.sort = sortSel.value as SortKey), render()) },
+    h("option", { value: "recent" }, "最近使った順"),
+    h("option", { value: "name" }, "名前順"),
+  );
+  sortSel.value = prefs.sort;
+  const filters: [Filter, string][] = [
+    ["all", "すべて"],
+    ["waiting", "入力待ち"],
+    ["working", "作業中"],
+    ["open", "起動中"],
+  ];
+  const chips = h("div", { class: "chips" });
+
+  function render(): void {
+    chips.replaceChildren(
+      ...filters.map(([k, label]) => {
+        const count = k === "waiting" ? projects.filter((p) => isWaiting(p.state)).length : 0;
+        return h(
+          "button",
+          { class: `chip${prefs.filter === k ? " on" : ""}`, onclick: () => ((prefs.filter = k), render()) },
+          count ? `${label} ${count}` : label,
+        );
+      }),
+    );
+    const q = search.value.trim().toLowerCase();
+    let items = projects.filter((p) => !q || p.id.toLowerCase().includes(q));
+    if (prefs.filter === "waiting") items = items.filter((p) => isWaiting(p.state));
+    if (prefs.filter === "working") items = items.filter((p) => p.state === "working");
+    if (prefs.filter === "open") items = items.filter((p) => p.state !== "none");
+    items.sort((a, b) =>
+      prefs.sort === "name"
+        ? a.repo.localeCompare(b.repo)
+        : Math.max(b.lastOpened, b.modifiedAt) - Math.max(a.lastOpened, a.modifiedAt),
+    );
+    list.replaceChildren(
+      ...(items.length === 0
+        ? [h("p", { class: "empty" }, projects.length === 0 ? `${me?.ghqRoot ?? "~/ghq"} にプロジェクトがありません。右上の＋から作れます。` : "該当なし")]
+        : items.map((p) =>
+            h(
+              "button",
+              { class: `card${isWaiting(p.state) ? " attention" : ""}`, onclick: () => openProject(p) },
+              h("div", { class: "row" }, h("span", { class: "name" }, p.repo), badge(p)),
+              h("div", { class: "meta" }, `${p.owner}${p.host !== "github.com" ? ` @ ${p.host}` : ""}`, h("span", {}, timeAgo(Math.max(p.lastOpened, p.modifiedAt)))),
+              p.lastMessage && p.state !== "none" ? h("div", { class: "last" }, p.lastMessage) : null,
+            ),
+          )),
+    );
+  }
+
+  search.addEventListener("input", render);
+  const view = h(
+    "div",
+    { class: "page list" },
+    h(
+      "header",
+      {},
+      h("h1", {}, "claude-deck"),
+      h("button", { class: "icon", title: "新規", onclick: () => showNewSheet() }, "＋"),
+    ),
+    h("div", { class: "toolbar" }, search, sortSel),
+    chips,
+    list,
+  );
+  listeners.add(render);
+  render();
+  mount(view, () => listeners.delete(render));
+}
+
+function sheet(title: string, ...content: HTMLElement[]): { el: HTMLElement; close: () => void } {
+  const close = () => wrap.remove();
+  const wrap: HTMLElement = h(
+    "div",
+    { class: "sheet-wrap", onclick: (e: Event) => e.target === wrap && close() },
+    h("div", { class: "sheet" }, h("div", { class: "sheet-head" }, h("h2", {}, title), h("button", { class: "icon", onclick: close }, "×")), ...content),
+  );
+  document.body.append(wrap);
+  return { el: wrap, close };
+}
+
+async function openProject(p: ProjectView): Promise<void> {
+  if (p.state !== "none") {
+    location.hash = `#/p/${encodeURIComponent(p.id)}`;
+    return;
+  }
+  let hasHistory = false;
+  try {
+    hasHistory = (await api<{ hasHistory: boolean }>(`/api/projects/info?id=${encodeURIComponent(p.id)}`)).hasHistory;
+  } catch (e) {
+    handleError(e);
+  }
+  const start = async (mode: "continue" | "new") => {
+    s.close();
+    try {
+      await api("/api/sessions", { method: "POST", body: { project: p.id, mode } });
+      location.hash = `#/p/${encodeURIComponent(p.id)}`;
+    } catch (e) {
+      handleError(e);
+    }
+  };
+  const s = sheet(
+    p.repo,
+    h("p", {}, hasHistory ? "前の会話があります。" : "このフォルダでの会話は見つかりませんでした。"),
+    h(
+      "div",
+      { class: "actions" },
+      h("button", { class: hasHistory ? "primary" : "", onclick: () => start("continue") }, "続きから（--continue）"),
+      h("button", { class: hasHistory ? "" : "primary", onclick: () => start("new") }, "新しく始める"),
+    ),
+  );
+}
+
+function showNewSheet(): void {
+  const owner = h("input", { value: me?.defaultOwner ?? "", placeholder: "owner" });
+  const repo = h("input", { placeholder: "リポジトリ名" });
+  const gitInit = h("input", { type: "checkbox", checked: true });
+  const url = h("input", { placeholder: "https://github.com/owner/repo または owner/repo", inputmode: "url", autocapitalize: "off" });
+  const busy = h("p", { class: "muted" });
+  const submit = async (body: unknown) => {
+    busy.textContent = "作成中…";
+    try {
+      const r = await api<{ project: ProjectView }>("/api/projects", { method: "POST", body });
+      s.close();
+      location.hash = `#/p/${encodeURIComponent(r.project.id)}`;
+    } catch (e) {
+      busy.textContent = "";
+      handleError(e);
+    }
+  };
+  const s = sheet(
+    "新規プロジェクト",
+    h(
+      "form",
+      { class: "form", onsubmit: (e: Event) => (e.preventDefault(), submit({ kind: "empty", owner: owner.value.trim(), repo: repo.value.trim(), gitInit: gitInit.checked })) },
+      h("h3", {}, "空のフォルダ"),
+      h("label", {}, "owner", owner),
+      h("label", {}, "名前", repo),
+      h("label", { class: "check" }, gitInit, "git init する"),
+      h("button", { type: "submit", class: "primary" }, "作って開く"),
+    ),
+    h(
+      "form",
+      { class: "form", onsubmit: (e: Event) => (e.preventDefault(), submit({ kind: "clone", url: url.value.trim() })) },
+      h("h3", {}, "clone"),
+      h("label", {}, "URL", url),
+      h("button", { type: "submit", class: "primary" }, "clone して開く"),
+    ),
+    busy,
+  );
+  repo.focus();
+}
+
+// ---------- terminal ----------
+const KEYS: { label: string; seq: string; cls?: string }[] = [
+  { label: "Esc", seq: "\x1b" },
+  { label: "Tab", seq: "\t" },
+  { label: "⇧Tab", seq: "\x1b[Z" },
+  { label: "↑", seq: "\x1b[A" },
+  { label: "↓", seq: "\x1b[B" },
+  { label: "←", seq: "\x1b[D" },
+  { label: "→", seq: "\x1b[C" },
+  { label: "⏎", seq: "\r", cls: "enter" },
+];
+const KEYS2: { label: string; seq: string; cls?: string }[] = [
+  { label: "^C", seq: "\x03" },
+  { label: "1", seq: "1", cls: "choice" },
+  { label: "2", seq: "2", cls: "choice" },
+  { label: "3", seq: "3", cls: "choice" },
+  { label: "/", seq: "/" },
+  { label: "^O", seq: "\x0f" },
+  { label: "^L", seq: "\x0c" },
+  { label: "Space", seq: " " },
+];
+
+function showTerminal(projectId: string): void {
+  let project = projects.find((p) => p.id === projectId);
+  const term = new Terminal({
+    fontSize: prefs.fontSize,
+    fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans Mono CJK JP", monospace',
+    cursorBlink: true,
+    scrollback: 1000,
+    allowProposedApi: true,
+    disableStdin: isTouch,
+    theme: { background: "#111318" },
+  });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  term.loadAddon(new Unicode11Addon());
+  term.unicode.activeVersion = "11";
+
+  const termEl = h("div", { class: "term" });
+  const stateEl = h("span", { class: "badge" });
+  const title = h("span", { class: "name" }, project?.repo ?? projectId);
+  let ws: WebSocket | null = null;
+  let closed = false;
+  let retry = 0;
+  let retryTimer: number | undefined;
+
+  const sendInput = (d: string) => {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "i", d }));
+  };
+  const sendResize = () => {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "r", c: term.cols, r: term.rows }));
+  };
+  term.onData(sendInput);
+
+  function connect(): void {
+    if (closed || !project) return;
+    clearTimeout(retryTimer);
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    fit.fit();
+    const sock = new WebSocket(`${proto}//${location.host}/ws/term?session=${encodeURIComponent(project.session)}&cols=${term.cols}&rows=${term.rows}`);
+    ws = sock;
+    sock.onopen = () => {
+      retry = 0;
+      term.reset();
+      sendResize();
+    };
+    sock.onmessage = (e) => term.write(typeof e.data === "string" ? e.data : "");
+    sock.onclose = (e) => {
+      if (ws !== sock || closed) return;
+      if (e.code === 4404) {
+        term.write("\r\n\x1b[33m[セッションがありません]\x1b[0m\r\n");
+        return;
+      }
+      retry += 1;
+      const wait = Math.min(10_000, 500 * 2 ** Math.min(retry, 5));
+      retryTimer = window.setTimeout(connect, wait);
+    };
+  }
+
+  function updateHeader(): void {
+    project = projects.find((p) => p.id === projectId) ?? project;
+    if (!project) return;
+    title.textContent = project.repo;
+    stateEl.className = `badge s-${project.state}`;
+    stateEl.textContent = STATE_LABEL[project.state] + (project.stateSource === "poll" ? "（推測）" : "");
+    keybar.classList.toggle("asking", project.state === "waiting_permission");
+    const waitingElsewhere = projects.filter((p) => p.id !== projectId && isWaiting(p.state)).length;
+    back.textContent = waitingElsewhere ? `← ${waitingElsewhere}` : "←";
+  }
+
+  const back = h("button", { class: "icon", onclick: () => (location.hash = "#/") }, "←");
+  const keyButtons = (keys: typeof KEYS) =>
+    keys.map((k) =>
+      h(
+        "button",
+        {
+          class: `key${k.cls ? ` ${k.cls}` : ""}`,
+          // pointerdown + preventDefault keeps the soft keyboard from closing when a key is tapped
+          onpointerdown: (e: Event) => {
+            e.preventDefault();
+            sendInput(k.seq);
+          },
+        },
+        k.label,
+      ),
+    );
+  const row2 = h("div", { class: "keys hidden" }, ...keyButtons(KEYS2));
+  const keybar = h(
+    "div",
+    { class: "keybar" },
+    h("div", { class: "keys" }, ...keyButtons(KEYS), h("button", { class: "key more", onpointerdown: (e: Event) => (e.preventDefault(), row2.classList.toggle("hidden"), fitSoon()) }, "…")),
+    row2,
+  );
+
+  const composer = h("textarea", { rows: "1", placeholder: "Claude に送る（日本語OK・複数行OK）", enterkeyhint: "send" });
+  composer.addEventListener("input", () => {
+    composer.style.height = "auto";
+    composer.style.height = `${Math.min(160, composer.scrollHeight)}px`;
+    fitSoon();
+  });
+  composer.addEventListener("keydown", (e) => {
+    // On PC, Ctrl/Cmd+Enter sends; plain Enter makes a new line.
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      sendText(true);
+    }
+  });
+  async function sendText(enter: boolean): Promise<void> {
+    if (!project) return;
+    const text = composer.value;
+    if (!text && !enter) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(project.session)}/send`, { method: "POST", body: { text, enter } });
+      composer.value = "";
+      composer.style.height = "auto";
+      fitSoon();
+    } catch (e) {
+      handleError(e);
+    }
+  }
+
+  const directBtn = h(
+    "button",
+    {
+      class: `icon small${isTouch ? "" : " on"}`,
+      title: "ターミナルに直接入力",
+      onclick: () => {
+        const on = !term.options.disableStdin;
+        term.options.disableStdin = on;
+        directBtn.classList.toggle("on", !on);
+        if (!on) term.focus();
+      },
+    },
+    "⌨",
+  );
+  const fontBtn = (delta: number, label: string) =>
+    h(
+      "button",
+      {
+        class: "icon small",
+        onclick: () => {
+          const size = Math.min(24, Math.max(8, prefs.fontSize + delta));
+          prefs.fontSize = size;
+          term.options.fontSize = size;
+          fitSoon();
+        },
+      },
+      label,
+    );
+
+  const view = h(
+    "div",
+    { class: "page terminal" },
+    h(
+      "header",
+      {},
+      back,
+      title,
+      stateEl,
+      h("span", { class: "spacer" }),
+      fontBtn(-1, "A−"),
+      fontBtn(1, "A+"),
+      directBtn,
+      h("button", { class: "icon small", title: "履歴", onclick: () => project && showHistory(project) }, "履歴"),
+      h("button", { class: "icon small danger", title: "終了", onclick: () => project && confirmKill(project) }, "終了"),
+    ),
+    termEl,
+    keybar,
+    h(
+      "div",
+      { class: "composer" },
+      composer,
+      h("button", { class: "primary", onclick: () => sendText(true) }, "送信"),
+      h("button", { class: "sub", title: "Enter を押さずに貼るだけ", onclick: () => sendText(false) }, "貼る"),
+    ),
+  );
+
+  let fitTimer: number | undefined;
+  function fitSoon(): void {
+    clearTimeout(fitTimer);
+    fitTimer = window.setTimeout(() => {
+      fit.fit();
+      sendResize();
+    }, 60);
+  }
+  const ro = new ResizeObserver(fitSoon);
+  const onVisible = () => {
+    if (document.visibilityState === "visible" && (!ws || ws.readyState === WebSocket.CLOSED)) connect();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+
+  listeners.add(updateHeader);
+  mount(view, () => {
+    closed = true;
+    clearTimeout(retryTimer);
+    listeners.delete(updateHeader);
+    document.removeEventListener("visibilitychange", onVisible);
+    ro.disconnect();
+    ws?.close();
+    term.dispose();
+    currentSession = null;
+  });
+  term.open(termEl);
+  ro.observe(termEl);
+  updateHeader();
+  const begin = () => {
+    if (!project) {
+      term.write("プロジェクトが見つかりません\r\n");
+      return;
+    }
+    currentSession = project.session;
+    if (project.state === "none") {
+      const id = project.id;
+      api<{ hasHistory: boolean }>(`/api/projects/info?id=${encodeURIComponent(id)}`)
+        .then((info) => api("/api/sessions", { method: "POST", body: { project: id, mode: info.hasHistory ? "continue" : "new" } }))
+        .then(() => refreshProjects())
+        .then(connect)
+        .catch(handleError);
+    } else connect();
+  };
+  if (project) begin();
+  else refreshProjects().then(() => {
+    project = projects.find((p) => p.id === projectId);
+    updateHeader();
+    begin();
+  }, handleError);
+}
+
+async function showHistory(p: ProjectView): Promise<void> {
+  try {
+    const text = await api<string>(`/api/sessions/${encodeURIComponent(p.session)}/history?lines=3000`);
+    const pre = h("pre", { class: "history" }, text.replace(/\s+$/, ""));
+    sheet(
+      `${p.repo} の履歴`,
+      h("div", { class: "actions" }, h("button", { onclick: () => navigator.clipboard?.writeText(text).then(() => toast("コピーしました"), () => toast("コピーできませんでした", "error")) }, "全部コピー")),
+      pre,
+    );
+    pre.scrollTop = pre.scrollHeight;
+  } catch (e) {
+    handleError(e);
+  }
+}
+
+function confirmKill(p: ProjectView): void {
+  const s = sheet(
+    "セッションを終了しますか？",
+    h("p", {}, `「${p.repo}」の tmux セッションを終了します。動いている Claude Code も止まります。`),
+    h("p", { class: "muted" }, "会話の記録は Claude Code 側に残るので、あとで「続きから」で戻れます。"),
+    h(
+      "div",
+      { class: "actions" },
+      h("button", { onclick: () => s.close() }, "やめる"),
+      h(
+        "button",
+        {
+          class: "danger",
+          onclick: async () => {
+            s.close();
+            try {
+              await api(`/api/sessions/${encodeURIComponent(p.session)}`, { method: "DELETE", body: { confirm: p.session } });
+              toast(`${p.repo} を終了しました`);
+              location.hash = "#/";
+            } catch (e) {
+              handleError(e);
+            }
+          },
+        },
+        "終了する",
+      ),
+    ),
+  );
+}
+
+// ---------- router ----------
+function route(): void {
+  const m = location.hash.match(/^#\/p\/(.+)$/);
+  if (m) showTerminal(decodeURIComponent(m[1]));
+  else showList();
+}
+
+async function boot(): Promise<void> {
+  try {
+    me = await api("/api/me");
+  } catch (e) {
+    if (e instanceof AuthError) return showLogin();
+    toast((e as Error).message, "error");
+    return;
+  }
+  window.onhashchange = route;
+  startPolling();
+  route();
+}
+
+boot();

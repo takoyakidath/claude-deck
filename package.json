@@ -1,0 +1,33 @@
+{
+  "name": "claude-deck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Claude Code CLI remote GUI wrapper with tmux session management",
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "claude-deck": "bin/claude-deck"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "start": "node dist/cli.js serve"
+  },
+  "dependencies": {
+    "node-pty": "1.1.0",
+    "ws": "8.23.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "8.18.1",
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/addon-unicode11": "0.8.0",
+    "@xterm/xterm": "5.5.0",
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3"
+  }
+}

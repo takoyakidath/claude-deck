@@ -90,7 +90,7 @@ Claude Code は決まった瞬間にフックを呼べます（公式ドキュ�
 
 | フック | 状態 |
 |---|---|
-| `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | 作業中 |
+| `UserPromptSubmit`, `PostToolUse` | 作業中（`PreToolUse` は毎回の起動コストを避けるため入れない） |
 | `Notification`（`permission_prompt`, `elicitation_dialog`） | 入力待ち（承認） |
 | `Stop`, `Notification`（`idle_prompt`） | 入力待ち（返事待ち）。`Stop` の最後の返答の1行目を一覧に出す |
 | `SessionEnd` | Claude 停止（シェルだけ） |
@@ -152,7 +152,7 @@ deck の外で使う claude にもフックは走りますが、上の通り何�
   - 状態で絞り込み（入力待ちだけ、など）
 - **新規作成**（ボタン1つ → シート）
   - 「空のフォルダ」：owner（既定 `takoyakidath`、設定で変更可）、リポジトリ名、`git init` するかのチェック
-  - 「clone」：URL を入れる。`ghq` が入っていれば `ghq get`、無ければ `git clone` で同じ場所に
+  - 「clone」：URL を入れる。ghq と同じ場所（`~/ghq/<host>/<owner>/<repo>`）に `git clone`（ghq 本体は不要）
   - 作ったらそのままセッション起動 → ターミナルへ
 - **ターミナル**：全画面 xterm.js。上に戻る・名前・状態・履歴・終了、下にキー帯と入力欄
 

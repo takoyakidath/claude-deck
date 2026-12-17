@@ -1,0 +1,284 @@
+// End-to-end test against a real tmux, with a fake `claude` that fires the real hook script.
+// Run with: npm test (builds dist/ first).
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { WebSocket } from "ws";
+
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const cli = path.join(root, "dist", "cli.js");
+const hook = path.join(root, "dist", "hook.js");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "deck-test-"));
+const dataDir = path.join(tmp, "data");
+const ghq = path.join(tmp, "ghq");
+const claudeDir = path.join(tmp, "claude-config");
+const socket = `deck-test-${process.pid}`;
+const PASSWORD = "correct horse battery";
+
+// Fake Claude Code: reports SessionStart, then for each line reports UserPromptSubmit, echoes, reports Stop.
+const fakeClaude = path.join(tmp, "bin", "claude");
+fs.mkdirSync(path.dirname(fakeClaude), { recursive: true });
+fs.writeFileSync(
+  fakeClaude,
+  `#!/bin/bash
+emit() { printf '%s' "$1" | ${JSON.stringify(process.execPath)} ${JSON.stringify(hook)}; }
+echo "FAKE CLAUDE READY args=$*"
+emit '{"hook_event_name":"SessionStart"}'
+while IFS= read -r line; do
+  emit '{"hook_event_name":"UserPromptSubmit"}'
+  sleep 1
+  echo "got: $line"
+  emit "{\\"hook_event_name\\":\\"Stop\\",\\"last_assistant_message\\":\\"done: $line\\"}"
+done
+`,
+  { mode: 0o755 },
+);
+
+const env = {
+  ...process.env,
+  CLAUDE_DECK_DATA_DIR: dataDir,
+  CLAUDE_DECK_GHQ_ROOT: ghq,
+  CLAUDE_DECK_TMUX_SOCKET: socket,
+  CLAUDE_DECK_CLAUDE_COMMAND: fakeClaude,
+  CLAUDE_DECK_PORT: "0",
+  CLAUDE_DECK_DEFAULT_OWNER: "tester",
+  CLAUDE_CONFIG_DIR: claudeDir,
+  SHELL: "/bin/bash",
+};
+delete env.CLAUDE_DECK_PASSWORD_HASH;
+delete env.TMUX;
+
+let server;
+let base;
+let cookie;
+
+function run(args, input) {
+  return execFileSync(process.execPath, [cli, ...args], { env, input, encoding: "utf8" });
+}
+
+async function req(p, { method = "GET", body, auth = true, origin = true, headers = {} } = {}) {
+  const h = { ...headers };
+  if (body !== undefined) h["Content-Type"] = "application/json";
+  if (auth && cookie) h.Cookie = cookie;
+  if (origin) h.Origin = base;
+  const res = await fetch(base + p, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+  const ct = res.headers.get("content-type") ?? "";
+  return { status: res.status, headers: res.headers, data: ct.includes("json") ? await res.json() : await res.text() };
+}
+
+async function waitFor(fn, what, ms = 15000) {
+  const end = Date.now() + ms;
+  let last;
+  while (Date.now() < end) {
+    last = await fn();
+    if (last) return last;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+before(async () => {
+  run(["set-password", "--stdin"], PASSWORD + "\n");
+  server = spawn(process.execPath, [cli, "serve"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let log = "";
+  server.stderr.on("data", (d) => (log += d));
+  base = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("server did not start: " + log)), 10000);
+    server.stdout.on("data", (d) => {
+      log += d;
+      const m = String(d).match(/listening on (http:\/\/\S+)/);
+      if (m) {
+        clearTimeout(t);
+        resolve(m[1]);
+      }
+    });
+  });
+});
+
+after(async () => {
+  server?.kill("SIGTERM");
+  try {
+    execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
+  } catch {}
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test("secret files are private", () => {
+  for (const f of ["auth.json", "hook-token"]) {
+    const mode = fs.statSync(path.join(dataDir, f)).mode & 0o777;
+    assert.equal(mode, 0o600, f);
+  }
+  const auth = fs.readFileSync(path.join(dataDir, "auth.json"), "utf8");
+  assert.ok(!auth.includes(PASSWORD), "password must not be stored in clear");
+});
+
+test("refuses to start without a password", () => {
+  const empty = fs.mkdtempSync(path.join(tmp, "nopw-"));
+  assert.throws(() => execFileSync(process.execPath, [cli, "serve"], { env: { ...env, CLAUDE_DECK_DATA_DIR: empty }, stdio: "pipe", timeout: 5000 }));
+});
+
+test("refuses a non-loopback bind unless allowed", () => {
+  assert.throws(() => execFileSync(process.execPath, [cli, "serve"], { env: { ...env, CLAUDE_DECK_HOST: "0.0.0.0" }, stdio: "pipe", timeout: 5000 }));
+});
+
+test("auth: API needs login, wrong password fails, right one sets cookie", async () => {
+  assert.equal((await req("/api/projects", { auth: false })).status, 401);
+  assert.equal((await req("/api/login", { method: "POST", body: { password: "nope" }, auth: false })).status, 401);
+  const r = await req("/api/login", { method: "POST", body: { password: PASSWORD }, auth: false });
+  assert.equal(r.status, 200);
+  const set = r.headers.get("set-cookie");
+  assert.match(set, /HttpOnly/);
+  assert.match(set, /SameSite=Strict/);
+  cookie = set.split(";")[0];
+  assert.equal((await req("/api/projects")).status, 200);
+});
+
+test("state-changing calls need a same-origin Origin header", async () => {
+  const r = await req("/api/projects", { method: "POST", body: { kind: "empty", repo: "x" }, origin: false });
+  assert.equal(r.status, 403);
+  const r2 = await req("/api/projects", { method: "POST", body: { kind: "empty", repo: "x" }, headers: { Origin: "https://evil.example" }, origin: false });
+  assert.equal(r2.status, 403);
+});
+
+test("clone refuses dangerous URLs", async () => {
+  for (const url of ["ext::sh -c touch% /tmp/pwned", "file:///etc", "--upload-pack=touch /tmp/x", "https://github.com/../x"]) {
+    const r = await req("/api/projects", { method: "POST", body: { kind: "clone", url } });
+    assert.equal(r.status, 400, url);
+  }
+});
+
+let project;
+test("create an empty project starts a tmux session running claude", async () => {
+  const r = await req("/api/projects", { method: "POST", body: { kind: "empty", owner: "tester", repo: "demo", gitInit: true } });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  project = r.data.project;
+  assert.equal(project.id, "github.com/tester/demo");
+  assert.ok(fs.existsSync(path.join(ghq, "github.com", "tester", "demo", ".git")));
+  execFileSync("tmux", ["-L", socket, "has-session", "-t", `=${project.session}`]);
+  const st = await waitFor(async () => {
+    const list = (await req("/api/projects")).data.projects;
+    const p = list.find((x) => x.id === project.id);
+    return p && p.state === "waiting_input" && p.stateSource === "hook" ? p : null;
+  }, "waiting_input from SessionStart hook");
+  assert.equal(st.state, "waiting_input");
+});
+
+test("bad names and duplicates are refused", async () => {
+  assert.equal((await req("/api/projects", { method: "POST", body: { kind: "empty", owner: "tester", repo: "../x" } })).status, 400);
+  assert.equal((await req("/api/projects", { method: "POST", body: { kind: "empty", owner: "tester", repo: "demo" } })).status, 400);
+});
+
+test("hook endpoint needs the hook token", async () => {
+  const r = await req("/api/hook", { method: "POST", body: { session: project.session, event: "Stop" }, headers: { Authorization: "Bearer wrong" } });
+  assert.equal(r.status, 401);
+});
+
+test("terminal websocket attaches and shows the session", async () => {
+  // no cookie -> refused
+  await assert.rejects(
+    new Promise((resolve, reject) => {
+      const w = new WebSocket(`${base.replace("http", "ws")}/ws/term?session=${project.session}`, { headers: { Origin: base } });
+      w.on("open", resolve);
+      w.on("error", reject);
+    }),
+  );
+  const ws = new WebSocket(`${base.replace("http", "ws")}/ws/term?session=${project.session}&cols=100&rows=30`, {
+    headers: { Origin: base, Cookie: cookie },
+  });
+  let out = "";
+  ws.on("message", (d) => (out += d.toString()));
+  await new Promise((r, j) => (ws.on("open", r), ws.on("error", j)));
+  await waitFor(async () => out.includes("FAKE CLAUDE READY"), "terminal output");
+  ws.send(JSON.stringify({ t: "r", c: 120, r: 40 }));
+  // typing through the terminal reaches the program
+  ws.send(JSON.stringify({ t: "i", d: "typed-in-terminal\r" }));
+  await waitFor(async () => out.includes("got: typed-in-terminal"), "echo of terminal input");
+  ws.close();
+});
+
+test("composer text is pasted and submitted; Stop hook updates state and last message", async () => {
+  const r = await req(`/api/sessions/${project.session}/send`, { method: "POST", body: { text: "こんにちは", enter: true } });
+  assert.equal(r.status, 200);
+  const p = await waitFor(async () => {
+    const list = (await req("/api/projects")).data.projects;
+    const x = list.find((y) => y.id === project.id);
+    return x && x.lastMessage === "done: こんにちは" ? x : null;
+  }, "Stop hook with last message");
+  assert.equal(p.state, "waiting_input");
+  const hist = await req(`/api/sessions/${project.session}/history?lines=200`);
+  assert.match(hist.data, /got: こんにちは/);
+});
+
+test("project info reports Claude history by path", async () => {
+  const enc = path.join(ghq, "github.com", "tester", "demo").replace(/[^A-Za-z0-9]/g, "-");
+  fs.mkdirSync(path.join(claudeDir, "projects", enc), { recursive: true });
+  fs.writeFileSync(path.join(claudeDir, "projects", enc, "abc.jsonl"), "{}\n");
+  const r = await req(`/api/projects/info?id=${encodeURIComponent(project.id)}`);
+  assert.equal(r.data.hasHistory, true);
+});
+
+test("kill needs confirmation, then removes the session; reopen uses --continue", async () => {
+  assert.equal((await req(`/api/sessions/${project.session}`, { method: "DELETE", body: {} })).status, 400);
+  assert.equal((await req(`/api/sessions/${project.session}`, { method: "DELETE", body: { confirm: project.session } })).status, 200);
+  assert.throws(() => execFileSync("tmux", ["-L", socket, "has-session", "-t", `=${project.session}`], { stdio: "ignore" }));
+  const list = (await req("/api/projects")).data.projects;
+  assert.equal(list.find((x) => x.id === project.id).state, "none");
+
+  const r = await req("/api/sessions", { method: "POST", body: { project: project.id, mode: "continue" } });
+  assert.equal(r.status, 200);
+  const hist = await waitFor(async () => {
+    const h = await req(`/api/sessions/${project.session}/history?lines=50`);
+    return /FAKE CLAUDE READY args=--continue/.test(h.data) ? h : null;
+  }, "claude --continue");
+  assert.ok(hist);
+});
+
+test("Claude exiting leaves a shell and shows as stopped", async () => {
+  execFileSync("tmux", ["-L", socket, "send-keys", "-t", `=${project.session}:`, "C-d"]);
+  await waitFor(async () => {
+    const list = (await req("/api/projects")).data.projects;
+    return list.find((x) => x.id === project.id)?.state === "shell";
+  }, "shell state");
+});
+
+test("install-hooks merges into existing settings and uninstall removes only ours", () => {
+  fs.mkdirSync(claudeDir, { recursive: true });
+  const settingsFile = path.join(claudeDir, "settings.json");
+  const original = {
+    model: "opus",
+    hooks: { Stop: [{ hooks: [{ type: "command", command: "echo mine" }] }] },
+  };
+  fs.writeFileSync(settingsFile, JSON.stringify(original));
+  run(["install-hooks"]);
+  run(["install-hooks"]); // idempotent
+  const s = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+  assert.equal(s.model, "opus");
+  assert.equal(s.hooks.Stop.length, 2);
+  assert.equal(s.hooks.Stop[0].hooks[0].command, "echo mine");
+  assert.match(s.hooks.Stop[1].hooks[0].command, /claude-deck-hook/);
+  assert.equal(s.hooks.UserPromptSubmit.length, 1);
+  const backups = fs.readdirSync(claudeDir).filter((f) => f.startsWith("settings.json.bak-claude-deck-"));
+  assert.ok(backups.length >= 1);
+  run(["uninstall-hooks"]);
+  const after = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+  assert.deepEqual(after, original);
+});
+
+test("the installed hook command is silent and exits 0 outside claude-deck sessions", () => {
+  const s = JSON.parse(run(["install-hooks", "--dry-run"]));
+  const cmd = s.hooks.Stop.at(-1).hooks[0].command;
+  const outEnv = { ...env };
+  delete outEnv.CLAUDE_DECK_SESSION;
+  const out = execFileSync("bash", ["-c", cmd], { env: outEnv, input: '{"hook_event_name":"Stop"}', encoding: "utf8" });
+  assert.equal(out, "");
+  // inside a session but server unreachable: still silent, still 0
+  const out2 = execFileSync("bash", ["-c", cmd], {
+    env: { ...outEnv, CLAUDE_DECK_SESSION: "x", CLAUDE_DECK_URL: "http://127.0.0.1:9" },
+    input: '{"hook_event_name":"Stop"}',
+    encoding: "utf8",
+  });
+  assert.equal(out2, "");
+});

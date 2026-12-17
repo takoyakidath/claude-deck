@@ -1,0 +1,441 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Duplex } from "node:stream";
+import { WebSocketServer, type WebSocket } from "ws";
+import * as pty from "node-pty";
+import {
+  COOKIE_NAME,
+  LoginThrottle,
+  issueCookieValue,
+  parseCookies,
+  safeEqualString,
+  verifyCookieValue,
+  verifyPassword,
+  type Secrets,
+} from "./auth.ts";
+import { isLoopback, type Config } from "./config.ts";
+import {
+  UserError,
+  cloneProject,
+  createEmptyProject,
+  hasClaudeHistory,
+  projectFromId,
+  scanProjects,
+  type Project,
+} from "./projects.ts";
+import { StateStore, type HookEvent } from "./state.ts";
+import { Tmux, sessionNameFor } from "./tmux.ts";
+
+const MAX_BODY = 256 * 1024;
+
+export interface DeckServer {
+  server: http.Server;
+  close(): Promise<void>;
+  url: string;
+}
+
+export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?: string; log?: (m: string) => void } = {}): Promise<DeckServer> {
+  const log = opts.log ?? ((m: string) => console.log(`[claude-deck] ${m}`));
+  if (!secrets.passwordHash) {
+    throw new Error("パスワードが未設定です。先に `claude-deck set-password` を実行してください。");
+  }
+  if (!isLoopback(cfg.host) && !cfg.allowRemoteBind) {
+    throw new Error(
+      `host=${cfg.host} はループバックではありません。公開は tailscale serve に任せてください。どうしても必要なら allowRemoteBind を true にしてください。`,
+    );
+  }
+  if (!isLoopback(cfg.host)) log(`警告: ${cfg.host} で待ち受けます。Tailscale 以外から届かないことを必ず確認してください。`);
+
+  const webDir = opts.webDir ?? path.join(path.dirname(fileURLToPath(import.meta.url)), "web");
+  const tmux = new Tmux(cfg.tmuxSocket);
+  const store = new StateStore(cfg.dataDir);
+  const throttle = new LoginThrottle();
+  /** URL the hook script in each tmux session posts to; set once the port is known. */
+  let baseUrl = "";
+
+  // ---- state polling ----
+  let polling = false;
+  async function poll(): Promise<void> {
+    if (polling) return;
+    polling = true;
+    try {
+      store.update(await tmux.listPanes());
+    } catch (e) {
+      log(`poll failed: ${(e as Error).message}`);
+    } finally {
+      polling = false;
+    }
+  }
+  await poll();
+  const pollTimer = setInterval(poll, cfg.pollIntervalMs);
+
+  // ---- helpers ----
+  function isAuthed(req: http.IncomingMessage): boolean {
+    return verifyCookieValue(secrets.cookieSecret, parseCookies(req.headers.cookie)[COOKIE_NAME]);
+  }
+
+  function requestHost(req: http.IncomingMessage): string | undefined {
+    const xf = req.headers["x-forwarded-host"];
+    return (Array.isArray(xf) ? xf[0] : xf) ?? req.headers.host;
+  }
+
+  /** Rejects cross-site requests: Origin must be this server (as seen by the browser) or an allowed origin. */
+  function originOk(req: http.IncomingMessage): boolean {
+    const origin = req.headers.origin;
+    if (!origin) return false;
+    if (cfg.allowedOrigins.includes(origin)) return true;
+    let host: string;
+    try {
+      host = new URL(origin).host;
+    } catch {
+      return false;
+    }
+    return host === req.headers.host || host === requestHost(req);
+  }
+
+  function isHttps(req: http.IncomingMessage): boolean {
+    if (cfg.secureCookie === "always") return true;
+    if (cfg.secureCookie === "never") return false;
+    const proto = req.headers["x-forwarded-proto"];
+    return (Array.isArray(proto) ? proto[0] : proto) === "https";
+  }
+
+  function send(res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+    const data = typeof body === "string" ? body : JSON.stringify(body);
+    res.writeHead(status, {
+      "Content-Type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...headers,
+    });
+    res.end(data);
+  }
+
+  function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      const ct = req.headers["content-type"] ?? "";
+      if (!ct.startsWith("application/json")) {
+        reject(new UserError("Content-Type は application/json にしてください"));
+        return;
+      }
+      let size = 0;
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > MAX_BODY) {
+          reject(new UserError("本文が大きすぎます"));
+          req.destroy();
+        } else chunks.push(c);
+      });
+      req.on("end", () => {
+        try {
+          const v = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          resolve(typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {});
+        } catch {
+          reject(new UserError("JSON が読めません"));
+        }
+      });
+      req.on("error", reject);
+    });
+  }
+
+  function projectView(p: Project) {
+    const session = sessionNameFor(p.host, p.owner, p.repo, p.path);
+    const st = store.get(session);
+    return {
+      id: p.id,
+      host: p.host,
+      owner: p.owner,
+      repo: p.repo,
+      session,
+      state: st.state,
+      stateSource: st.source,
+      stateSince: st.since,
+      lastMessage: st.lastMessage ?? null,
+      attached: st.attached,
+      previouslyOpen: st.state === "none" && store.wasKnown(session),
+      lastOpened: store.lastOpened(p.id),
+      modifiedAt: p.modifiedAt,
+    };
+  }
+
+  async function ensureSession(p: Project, mode: "continue" | "new"): Promise<string> {
+    const name = sessionNameFor(p.host, p.owner, p.repo, p.path);
+    if (!(await tmux.hasSession(name))) {
+      const cmd = mode === "continue" ? `${cfg.claudeCommand} --continue` : cfg.claudeCommand;
+      await tmux.newSession({
+        name,
+        dir: p.path,
+        env: { CLAUDE_DECK_SESSION: name, CLAUDE_DECK_URL: baseUrl },
+        startCommand: cmd,
+      });
+      log(`started session ${name} (${mode})`);
+    }
+    store.markOpened(p.id, name);
+    await poll();
+    return name;
+  }
+
+  function sessionFromParam(name: string): string | null {
+    return /^[A-Za-z0-9_-]{1,200}$/.test(name) ? name : null;
+  }
+
+  // ---- static files ----
+  const STATIC_TYPES: Record<string, string> = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webmanifest": "application/manifest+json",
+    ".json": "application/json",
+  };
+
+  function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): void {
+    const rel = pathname === "/" ? "index.html" : pathname.slice(1);
+    const file = path.resolve(webDir, rel);
+    if (!file.startsWith(path.resolve(webDir) + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+      send(res, 404, "not found");
+      return;
+    }
+    const host = requestHost(req) ?? "";
+    res.writeHead(200, {
+      "Content-Type": STATIC_TYPES[path.extname(file)] ?? "application/octet-stream",
+      "Cache-Control": rel === "index.html" ? "no-cache" : "public, max-age=300",
+      "Content-Security-Policy": `default-src 'self'; connect-src 'self' ws://${host} wss://${host}; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    });
+    fs.createReadStream(file).pipe(res);
+  }
+
+  // ---- HTTP API ----
+  async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://x");
+    const p = url.pathname;
+    const method = req.method ?? "GET";
+
+    if (!p.startsWith("/api/")) {
+      if (method !== "GET" && method !== "HEAD") return send(res, 405, "method not allowed");
+      return serveStatic(req, res, p);
+    }
+
+    // Hook endpoint: local token, no cookie. Behind tailscale serve the remote address is also
+    // 127.0.0.1, so the token is what protects it.
+    if (p === "/api/hook" && method === "POST") {
+      const auth = req.headers.authorization ?? "";
+      if (!auth.startsWith("Bearer ") || !safeEqualString(auth.slice(7), secrets.hookToken)) {
+        return send(res, 401, { error: "unauthorized" });
+      }
+      const body = await readJson(req);
+      const session = sessionFromParam(String(body.session ?? ""));
+      if (!session || typeof body.event !== "string") return send(res, 400, { error: "bad event" });
+      const ev: HookEvent = {
+        session,
+        event: body.event,
+        notificationType: typeof body.notificationType === "string" ? body.notificationType : undefined,
+        message: typeof body.message === "string" ? body.message.slice(0, 300) : undefined,
+      };
+      const st = store.applyHook(ev);
+      return send(res, 200, { ok: true, state: st });
+    }
+
+    if (method !== "GET" && !originOk(req)) return send(res, 403, { error: "bad origin" });
+
+    if (p === "/api/login" && method === "POST") {
+      const wait = throttle.check();
+      if (wait > 0) return send(res, 429, { error: `少し待ってからもう一度（${Math.ceil(wait / 1000)}秒）` });
+      const body = await readJson(req);
+      const ok = typeof body.password === "string" && verifyPassword(body.password, secrets.passwordHash!);
+      if (!ok) {
+        throttle.fail();
+        log("login failed");
+        return send(res, 401, { error: "パスワードが違います" });
+      }
+      throttle.succeed();
+      const value = issueCookieValue(secrets.cookieSecret, cfg.sessionTtlSeconds);
+      const flags = [`${COOKIE_NAME}=${value}`, "Path=/", "HttpOnly", "SameSite=Strict", `Max-Age=${cfg.sessionTtlSeconds}`];
+      if (isHttps(req)) flags.push("Secure");
+      return send(res, 200, { ok: true }, { "Set-Cookie": flags.join("; ") });
+    }
+    if (p === "/api/logout" && method === "POST") {
+      return send(res, 200, { ok: true }, { "Set-Cookie": `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+    }
+
+    if (!isAuthed(req)) return send(res, 401, { error: "login required" });
+
+    if (p === "/api/me" && method === "GET") {
+      return send(res, 200, { ok: true, defaultOwner: cfg.defaultOwner, defaultHost: cfg.defaultHost, ghqRoot: cfg.ghqRoot });
+    }
+
+    if (p === "/api/projects" && method === "GET") {
+      const projects = scanProjects(cfg.ghqRoot).map(projectView);
+      return send(res, 200, { projects });
+    }
+
+    if (p === "/api/projects" && method === "POST") {
+      const body = await readJson(req);
+      let proj: Project;
+      if (body.kind === "empty") {
+        proj = await createEmptyProject(
+          cfg.ghqRoot,
+          String(body.host ?? cfg.defaultHost),
+          String(body.owner ?? cfg.defaultOwner),
+          String(body.repo ?? ""),
+          body.gitInit !== false,
+        );
+      } else if (body.kind === "clone") {
+        proj = await cloneProject(cfg.ghqRoot, String(body.url ?? ""));
+      } else {
+        throw new UserError("kind は empty か clone です");
+      }
+      log(`created project ${proj.id}`);
+      const session = await ensureSession(proj, "new");
+      return send(res, 200, { project: projectView(proj), session });
+    }
+
+    if (p === "/api/projects/info" && method === "GET") {
+      const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
+      if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
+      return send(res, 200, { project: projectView(proj), hasHistory: hasClaudeHistory(proj.path) });
+    }
+
+    if (p === "/api/sessions" && method === "POST") {
+      const body = await readJson(req);
+      const proj = projectFromId(cfg.ghqRoot, String(body.project ?? ""));
+      if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
+      const mode = body.mode === "new" ? "new" : "continue";
+      const session = await ensureSession(proj, mode);
+      return send(res, 200, { session, project: projectView(proj) });
+    }
+
+    const m = p.match(/^\/api\/sessions\/([^/]+)(\/[a-z]+)?$/);
+    if (m) {
+      const name = sessionFromParam(decodeURIComponent(m[1]));
+      if (!name) return send(res, 400, { error: "bad session" });
+      const sub = m[2] ?? "";
+      if (sub === "" && method === "DELETE") {
+        const body = await readJson(req);
+        if (body.confirm !== name) return send(res, 400, { error: "確認のためセッション名を送ってください" });
+        if (await tmux.hasSession(name)) await tmux.killSession(name);
+        store.forget(name);
+        await poll();
+        log(`killed session ${name}`);
+        return send(res, 200, { ok: true });
+      }
+      if (!(await tmux.hasSession(name))) return send(res, 404, { error: "セッションがありません" });
+      if (sub === "" && method === "GET") {
+        return send(res, 200, { session: name, ...store.get(name) });
+      }
+      if (sub === "/history" && method === "GET") {
+        const lines = Math.min(20000, Math.max(50, Number(url.searchParams.get("lines") ?? 3000)));
+        return send(res, 200, await tmux.capture(name, lines));
+      }
+      if (sub === "/send" && method === "POST") {
+        const body = await readJson(req);
+        const text = typeof body.text === "string" ? body.text : "";
+        if (text.length > 100_000) throw new UserError("長すぎます");
+        if (text.length > 0) await tmux.paste(name, text);
+        if (body.enter === true) {
+          await new Promise((r) => setTimeout(r, 120));
+          await tmux.sendKeys(name, ["Enter"]);
+          store.noteUserInput(name);
+        }
+        return send(res, 200, { ok: true });
+      }
+    }
+
+    return send(res, 404, { error: "not found" });
+  }
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch((e: unknown) => {
+      if (e instanceof UserError) send(res, 400, { error: e.message });
+      else {
+        log(`error: ${(e as Error).message}`);
+        if (!res.headersSent) send(res, 500, { error: (e as Error).message });
+      }
+    });
+  });
+
+  // ---- terminal WebSocket ----
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  server.on("upgrade", (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
+    const url = new URL(req.url ?? "/", "http://x");
+    if (url.pathname !== "/ws/term" || !isAuthed(req) || !originOk(req)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => void attach(ws, url));
+  });
+
+  async function attach(ws: WebSocket, url: URL): Promise<void> {
+    const name = sessionFromParam(url.searchParams.get("session") ?? "");
+    if (!name || !(await tmux.hasSession(name))) {
+      ws.close(4404, "no session");
+      return;
+    }
+    const cols = clamp(Number(url.searchParams.get("cols")), 20, 500, 80);
+    const rows = clamp(Number(url.searchParams.get("rows")), 5, 300, 24);
+    const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor" } as Record<string, string>;
+    delete env.TMUX;
+    if (!env.LANG && !env.LC_ALL) env.LANG = "C.UTF-8";
+    const term = pty.spawn("tmux", tmux.attachArgs(name), { name: "xterm-256color", cols, rows, cwd: process.env.HOME, env });
+    term.onData((d) => {
+      if (ws.readyState === ws.OPEN) ws.send(d);
+    });
+    term.onExit(() => {
+      if (ws.readyState === ws.OPEN) ws.close(4000, "detached");
+    });
+    ws.on("message", (raw) => {
+      let msg: { t?: string; d?: string; c?: number; r?: number };
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (msg.t === "i" && typeof msg.d === "string") {
+        term.write(msg.d);
+        if (/[\r1-9]/.test(msg.d)) store.noteUserInput(name);
+      } else if (msg.t === "r") {
+        term.resize(clamp(Number(msg.c), 20, 500, cols), clamp(Number(msg.r), 5, 300, rows));
+      }
+    });
+    ws.on("close", () => {
+      try {
+        term.kill();
+      } catch {
+        /* already gone */
+      }
+    });
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(cfg.port, cfg.host, () => resolve());
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : cfg.port;
+  const hookHost = cfg.host === "0.0.0.0" ? "127.0.0.1" : cfg.host === "::" ? "::1" : cfg.host;
+  baseUrl = `http://${hookHost.includes(":") ? `[${hookHost}]` : hookHost}:${actualPort}`;
+  log(`listening on http://${cfg.host}:${actualPort}`);
+
+  return {
+    server,
+    url: `http://${cfg.host}:${actualPort}`,
+    async close() {
+      clearInterval(pollTimer);
+      for (const c of wss.clients) c.terminate();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}
+
+function clamp(n: number, lo: number, hi: number, dflt: number): number {
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(hi, Math.max(lo, Math.floor(n)));
+}
+

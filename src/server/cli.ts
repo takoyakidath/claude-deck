@@ -1,0 +1,267 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import { authPaths, loadSecrets, setPassword } from "./auth.ts";
+import { loadConfig } from "./config.ts";
+import { startServer } from "./server.ts";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url)); // dist/
+const HOOK_MARK = "# claude-deck-hook";
+/** Events the hook listens to. Kept to long-standing ones so older Claude Code versions accept the settings. */
+const HOOK_EVENTS = ["UserPromptSubmit", "PostToolUse", "PermissionRequest", "Notification", "Stop", "SessionStart", "SessionEnd"];
+
+const USAGE = `claude-deck <command>
+
+  serve              サーバーを起動する
+  set-password       ログインパスワードを設定する（--stdin で標準入力から1行）
+  install-hooks      Claude Code の hooks を ~/.claude/settings.json に追加する（--dry-run で表示だけ）
+  uninstall-hooks    追加した hooks を外す
+  install-service    systemd ユーザーサービスのファイルを書き出す
+  doctor             必要なものがそろっているか確かめる
+`;
+
+async function main(argv: string[]): Promise<number> {
+  const [cmd, ...rest] = argv;
+  switch (cmd) {
+    case "serve":
+      return serve();
+    case "set-password":
+      return setPasswordCmd(rest.includes("--stdin"));
+    case "install-hooks":
+      return installHooks(rest.includes("--dry-run"));
+    case "uninstall-hooks":
+      return uninstallHooks();
+    case "install-service":
+      return installService();
+    case "doctor":
+      return doctor();
+    default:
+      process.stdout.write(USAGE);
+      return cmd ? 1 : 0;
+  }
+}
+
+async function serve(): Promise<number> {
+  const cfg = loadConfig();
+  const secrets = loadSecrets(cfg.dataDir);
+  const srv = await startServer(cfg, secrets);
+  const stop = () => {
+    // tmux sessions keep running; only the web server stops.
+    srv.close().finally(() => process.exit(0));
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  return new Promise(() => {});
+}
+
+function ask(prompt: string, hidden: boolean): Promise<string> {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    if (hidden) {
+      const anyRl = rl as unknown as { _writeToOutput: (s: string) => void; output: NodeJS.WritableStream };
+      anyRl._writeToOutput = (s: string) => {
+        if (s.startsWith(prompt)) anyRl.output.write(prompt);
+        else if (s.includes("\n") || s.includes("\r")) anyRl.output.write("\n");
+      };
+    }
+    rl.question(prompt, (a) => {
+      rl.close();
+      resolve(a);
+    });
+  });
+}
+
+async function setPasswordCmd(fromStdin: boolean): Promise<number> {
+  const cfg = loadConfig();
+  let pw: string;
+  if (fromStdin) {
+    const chunks: Buffer[] = [];
+    for await (const c of process.stdin) chunks.push(c as Buffer);
+    pw = Buffer.concat(chunks).toString("utf8").split("\n")[0];
+  } else {
+    if (!process.stdin.isTTY) {
+      console.error("端末から実行するか、--stdin を付けてください");
+      return 1;
+    }
+    pw = await ask("新しいパスワード: ", true);
+    const again = await ask("もう一度: ", true);
+    if (pw !== again) {
+      console.error("一致しません");
+      return 1;
+    }
+  }
+  try {
+    setPassword(cfg.dataDir, pw);
+  } catch (e) {
+    console.error((e as Error).message);
+    return 1;
+  }
+  console.log(`保存しました: ${authPaths(cfg.dataDir).auth}（権限 600）。ログイン中のブラウザはすべてログアウトされます。`);
+  return 0;
+}
+
+function claudeSettingsPath(): string {
+  const dir = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
+  return path.join(dir, "settings.json");
+}
+
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function hookCommand(): string {
+  const hookJs = path.join(HERE, "hook.js");
+  return `[ -n "$CLAUDE_DECK_SESSION" ] && ${shQuote(process.execPath)} ${shQuote(hookJs)}; exit 0 ${HOOK_MARK}`;
+}
+
+type HookEntry = { type?: string; command?: string; timeout?: number };
+type HookGroup = { matcher?: string; hooks?: HookEntry[] };
+type Settings = { hooks?: Record<string, HookGroup[]> } & Record<string, unknown>;
+
+function stripOurs(settings: Settings): Settings {
+  if (!settings.hooks) return settings;
+  for (const [event, groups] of Object.entries(settings.hooks)) {
+    if (!Array.isArray(groups)) continue;
+    const kept = groups
+      .map((g) => ({ ...g, hooks: (g.hooks ?? []).filter((h) => !(h.command ?? "").includes(HOOK_MARK)) }))
+      .filter((g) => g.hooks.length > 0);
+    if (kept.length > 0) settings.hooks[event] = kept;
+    else delete settings.hooks[event];
+  }
+  if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
+  return settings;
+}
+
+function readSettings(file: string): Settings {
+  if (!fs.existsSync(file)) return {};
+  const text = fs.readFileSync(file, "utf8");
+  return text.trim() ? (JSON.parse(text) as Settings) : {};
+}
+
+function writeSettings(file: string, settings: Settings): void {
+  if (fs.existsSync(file)) {
+    const backup = `${file}.bak-claude-deck-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    fs.copyFileSync(file, backup);
+    console.log(`元のファイルを残しました: ${backup}`);
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n");
+  fs.renameSync(tmp, file);
+}
+
+function installHooks(dryRun: boolean): number {
+  if (!fs.existsSync(path.join(HERE, "hook.js"))) {
+    console.error("dist/hook.js がありません。先に npm run build を実行してください。");
+    return 1;
+  }
+  const file = claudeSettingsPath();
+  const settings = stripOurs(readSettings(file));
+  settings.hooks ??= {};
+  for (const ev of HOOK_EVENTS) {
+    settings.hooks[ev] ??= [];
+    settings.hooks[ev].push({ hooks: [{ type: "command", command: hookCommand(), timeout: 5 }] });
+  }
+  if (dryRun) {
+    console.log(JSON.stringify(settings, null, 2));
+    return 0;
+  }
+  writeSettings(file, settings);
+  console.log(`${file} に hooks を追加しました（${HOOK_EVENTS.join(", ")}）。既に動いている claude には次の起動から効きます。`);
+  return 0;
+}
+
+function uninstallHooks(): number {
+  const file = claudeSettingsPath();
+  if (!fs.existsSync(file)) {
+    console.log("設定ファイルがありません。何もしません。");
+    return 0;
+  }
+  writeSettings(file, stripOurs(readSettings(file)));
+  console.log(`${file} から claude-deck の hooks を外しました。`);
+  return 0;
+}
+
+function installService(): number {
+  const unitDir = path.join(process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), ".config"), "systemd", "user");
+  const unit = path.join(unitDir, "claude-deck.service");
+  const content = `[Unit]
+Description=claude-deck (Claude Code remote GUI)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${process.execPath} ${path.join(HERE, "cli.js")} serve
+Environment=PATH=${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}
+Restart=on-failure
+RestartSec=3
+# Only stop the web server. tmux (and the Claude Code sessions in it) must survive a restart.
+KillMode=process
+
+[Install]
+WantedBy=default.target
+`;
+  fs.mkdirSync(unitDir, { recursive: true });
+  fs.writeFileSync(unit, content);
+  console.log(`書き出しました: ${unit}
+
+続けてこれを実行してください:
+  systemctl --user daemon-reload
+  systemctl --user enable --now claude-deck
+  sudo loginctl enable-linger ${os.userInfo().username}
+`);
+  return 0;
+}
+
+function which(cmd: string, args: string[]): string | null {
+  try {
+    return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\n")[0];
+  } catch {
+    return null;
+  }
+}
+
+function doctor(): number {
+  const cfg = loadConfig();
+  let ok = true;
+  const line = (good: boolean, label: string, detail: string) => {
+    if (!good) ok = false;
+    console.log(`${good ? "OK " : "NG "} ${label}: ${detail}`);
+  };
+  line(true, "node", process.version);
+  const tmux = which("tmux", ["-V"]);
+  line(!!tmux, "tmux", tmux ?? "見つかりません（sudo apt install tmux）");
+  const claude = which("bash", ["-lc", `command -v ${cfg.claudeCommand.split(" ")[0]}`]);
+  line(!!claude, "claude", claude ?? "ログインシェルの PATH に見つかりません");
+  line(fs.existsSync(cfg.ghqRoot), "ghqRoot", cfg.ghqRoot);
+  const paths = authPaths(cfg.dataDir);
+  try {
+    const s = loadSecrets(cfg.dataDir);
+    line(!!s.passwordHash, "password", s.passwordHash ? "設定済み" : "未設定（claude-deck set-password）");
+  } catch (e) {
+    line(false, "secrets", (e as Error).message);
+  }
+  line(fs.existsSync(paths.hookToken), "hook-token", paths.hookToken);
+  let hooks = false;
+  try {
+    hooks = JSON.stringify(readSettings(claudeSettingsPath())).includes(HOOK_MARK);
+  } catch {
+    /* unreadable settings */
+  }
+  line(hooks, "hooks", hooks ? "入っています" : "未設定（claude-deck install-hooks）。無くても動きますが状態判定が推測になります");
+  line(true, "listen", `${cfg.host}:${cfg.port}`);
+  return ok ? 0 : 1;
+}
+
+main(process.argv.slice(2)).then(
+  (code) => {
+    if (code !== undefined) process.exitCode = code;
+  },
+  (e: unknown) => {
+    console.error((e as Error).message);
+    process.exit(1);
+  },
+);
