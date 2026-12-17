@@ -1,0 +1,4 @@
+#!/bin/sh
+# claude-deck CLI. Runs dist/cli.js with the node on PATH (or $CLAUDE_DECK_NODE).
+here=$(dirname "$(readlink -f "$0")")
+exec "${CLAUDE_DECK_NODE:-node}" "$here/../dist/cli.js" "$@"

@@ -1,0 +1,3 @@
+# /etc/wsl.conf （WSL の中。sudo で編集し、Windows 側で `wsl --shutdown` してから起動し直す）
+[boot]
+systemd=true

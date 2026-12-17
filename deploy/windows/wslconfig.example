@@ -1,0 +1,6 @@
+# %UserProfile%\.wslconfig （Windows 側。編集後に `wsl --shutdown`）
+[wsl2]
+# 何もしていなくても WSL の VM を止めない
+vmIdleTimeout=-1
+# Windows 11 22H2 以降: Windows と WSL で localhost を共有する（tailscale serve から WSL のサーバーに届くようにする）
+networkingMode=mirrored

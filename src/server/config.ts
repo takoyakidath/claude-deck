@@ -1,0 +1,97 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export interface Config {
+  /** Address the HTTP server binds to. Loopback only unless allowRemoteBind is set. */
+  host: string;
+  port: number;
+  /** ghq root. Projects live at <ghqRoot>/<host>/<owner>/<repo>. */
+  ghqRoot: string;
+  /** Host directory used for new projects (ghq layout). */
+  defaultHost: string;
+  /** Owner used by default when creating an empty project. */
+  defaultOwner: string;
+  /** tmux socket name (tmux -L). Keeps our sessions apart from the user's own tmux. */
+  tmuxSocket: string;
+  /** Command typed into a new session's shell to start Claude Code. */
+  claudeCommand: string;
+  /** Directory for auth.json, hook-token and state.json. */
+  dataDir: string;
+  /** Allow binding to a non-loopback address. Off by default. */
+  allowRemoteBind: boolean;
+  /** "auto" sets the Secure cookie flag when the request came over https (X-Forwarded-Proto). */
+  secureCookie: "auto" | "always" | "never";
+  /** Extra Origins allowed for API/WebSocket calls, e.g. "https://mypc.tailnet.ts.net". */
+  allowedOrigins: string[];
+  /** Seconds a login stays valid. */
+  sessionTtlSeconds: number;
+  /** State poll interval in milliseconds. */
+  pollIntervalMs: number;
+}
+
+export function expandHome(p: string): string {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+export function defaultDataDir(): string {
+  const xdg = process.env.XDG_CONFIG_HOME;
+  return path.join(xdg && xdg.length > 0 ? xdg : path.join(os.homedir(), ".config"), "claude-deck");
+}
+
+function envBool(v: string | undefined): boolean | undefined {
+  if (v === undefined) return undefined;
+  return ["1", "true", "yes", "on"].includes(v.toLowerCase());
+}
+
+/**
+ * Config precedence: built-in defaults < <dataDir>/config.json < environment variables.
+ * Credentials never live here; see auth.ts.
+ */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const dataDir = expandHome(env.CLAUDE_DECK_DATA_DIR ?? defaultDataDir());
+  let file: Partial<Config> = {};
+  const configPath = path.join(dataDir, "config.json");
+  if (fs.existsSync(configPath)) {
+    file = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<Config>;
+  }
+  const cfg: Config = {
+    host: "127.0.0.1",
+    port: 8787,
+    ghqRoot: "~/ghq",
+    defaultHost: "github.com",
+    defaultOwner: os.userInfo().username,
+    tmuxSocket: "claude-deck",
+    claudeCommand: "claude",
+    dataDir,
+    allowRemoteBind: false,
+    secureCookie: "auto",
+    allowedOrigins: [],
+    sessionTtlSeconds: 30 * 24 * 3600,
+    pollIntervalMs: 2000,
+    ...file,
+  };
+  cfg.dataDir = dataDir;
+  if (env.CLAUDE_DECK_HOST) cfg.host = env.CLAUDE_DECK_HOST;
+  if (env.CLAUDE_DECK_PORT) cfg.port = Number(env.CLAUDE_DECK_PORT);
+  if (env.CLAUDE_DECK_GHQ_ROOT) cfg.ghqRoot = env.CLAUDE_DECK_GHQ_ROOT;
+  if (env.CLAUDE_DECK_DEFAULT_OWNER) cfg.defaultOwner = env.CLAUDE_DECK_DEFAULT_OWNER;
+  if (env.CLAUDE_DECK_TMUX_SOCKET) cfg.tmuxSocket = env.CLAUDE_DECK_TMUX_SOCKET;
+  if (env.CLAUDE_DECK_CLAUDE_COMMAND) cfg.claudeCommand = env.CLAUDE_DECK_CLAUDE_COMMAND;
+  const remote = envBool(env.CLAUDE_DECK_ALLOW_REMOTE_BIND);
+  if (remote !== undefined) cfg.allowRemoteBind = remote;
+  if (env.CLAUDE_DECK_ALLOWED_ORIGINS) {
+    cfg.allowedOrigins = env.CLAUDE_DECK_ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  cfg.ghqRoot = path.resolve(expandHome(cfg.ghqRoot));
+  if (!Number.isInteger(cfg.port) || cfg.port < 0 || cfg.port > 65535) {
+    throw new Error(`invalid port: ${cfg.port}`);
+  }
+  return cfg;
+}
+
+export function isLoopback(host: string): boolean {
+  return host === "127.0.0.1" || host === "::1" || host === "localhost";
+}

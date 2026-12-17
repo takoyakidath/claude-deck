@@ -1,2 +1,202 @@
 # claude-deck
-Claude Code CLI remote GUI wrapper with tmux session management
+
+Claude Code CLI を tmux 越しにブラウザ（スマホ優先）から操作する、薄い Web ラッパーです。
+
+- `~/ghq/<host>/<owner>/<repo>` のプロジェクトを一覧し、プロジェクトごとに tmux セッションを1つ持つ
+- ブラウザを閉じても tmux と Claude Code は動き続ける。開き直すとそのまま続き
+- PC を再起動したあとは、開くときに `claude --continue` で直前の会話から再開できる
+- 一覧で「作業中 / 承認待ち / 入力待ち / Claude停止 / セッションなし」が分かる（Claude Code の hooks を使用）
+- スマホ用に特殊キーの帯（Esc、Tab、⇧Tab、矢印、Enter、Ctrl+C、1/2/3 など）と、日本語が打ちやすい入力欄
+
+Claude Code 自体の機能（会話の継続、CLAUDE.md、承認フロー）は作り直していません。ターミナルの中身はそのままの Claude Code です。
+設計の背景は [docs/PLAN.md](docs/PLAN.md) にあります。
+
+> **注意**：任意のコマンドを動かせるツールです。公開インターネットには出さず、Tailscale の中だけで使ってください。
+> サーバーは既定で `127.0.0.1` にしか bind しません。
+
+## 構成
+
+```
+iPhone / PC ─https─▶ Windows の tailscale serve ─▶ localhost:8787 ─▶ WSL2 の claude-deck ─▶ tmux -L claude-deck ─▶ claude
+```
+
+## 必要なもの（WSL2 の Ubuntu の中）
+
+- Node.js 20 以上（22 推奨）
+- tmux（`sudo apt install tmux`）
+- git
+- `node-pty` のビルド用: `sudo apt install build-essential python3`
+- Claude Code（WSL の中にインストールし、一度 `claude` を起動してログインしておく）
+- Windows 側に Tailscale
+
+## インストール
+
+```bash
+mkdir -p ~/ghq/github.com/takoyakidath
+git clone https://github.com/takoyakidath/claude-deck ~/ghq/github.com/takoyakidath/claude-deck
+cd ~/ghq/github.com/takoyakidath/claude-deck
+npm ci
+npm run build
+./bin/claude-deck doctor
+```
+
+`doctor` が NG を出したら、その行に書いてあるものを入れてください。
+
+## 認証の設定
+
+```bash
+./bin/claude-deck set-password
+```
+
+- 8文字以上。パスワードは **scrypt でハッシュ化**して `~/.config/claude-deck/auth.json`（権限 600）に保存されます。平文はどこにも残りません
+- 同じファイルにクッキー署名用のランダムな鍵が入ります。パスワードを変えると鍵も作り直され、ログイン中のブラウザはすべてログアウトされます
+- hooks 用のトークンは `~/.config/claude-deck/hook-token`（権限 600）に自動で作られます
+- 環境変数で渡したい場合は `CLAUDE_DECK_PASSWORD_HASH` にハッシュ文字列（`auth.json` の `passwordHash` と同じ形式）を入れてください
+- これらのファイルが他のユーザーから読める権限だと、サーバーは起動を拒否します
+- ログインは 30 日有効（`sessionTtlSeconds` で変更可）。5回続けて失敗すると、失敗のたびに待ち時間が延びます（最大60秒）
+
+認証情報はリポジトリには一切入りません。
+
+## 状態判定の hooks を入れる（推奨）
+
+```bash
+./bin/claude-deck install-hooks            # ~/.claude/settings.json に追加
+./bin/claude-deck install-hooks --dry-run  # 書き込まずに結果だけ表示
+./bin/claude-deck uninstall-hooks          # 外す
+```
+
+- 既存の設定は残したまま、claude-deck の分だけを足します。書き込む前に `settings.json.bak-claude-deck-<日時>` を作ります
+- 追加するフック: `UserPromptSubmit` `PostToolUse` `PermissionRequest` `Notification` `Stop` `SessionStart` `SessionEnd`
+- claude-deck が起動したセッションの中（環境変数 `CLAUDE_DECK_SESSION` がある時）だけ動きます。それ以外の claude では何もせずに終わります。何も出力せず、必ず終了コード 0 で終わるので、Claude Code の動きは変わりません
+- 入れなくても動きます。その場合の状態は「最後の出力から3秒以内なら作業中、それ以外は入力待ち」という推測になり、画面に「（推測）」と出ます
+- リポジトリの場所を変えたり node を入れ替えたりしたら、もう一度 `install-hooks` を実行してください（node と hook.js の絶対パスを書き込むため）
+
+## 起動（手動）
+
+```bash
+./bin/claude-deck serve
+```
+
+`http://127.0.0.1:8787` で待ち受けます。WSL の中のブラウザか、Windows のブラウザで `http://localhost:8787` を開いて確認できます。
+
+## スマホから使う（Tailscale）
+
+Windows の PowerShell で一度だけ:
+
+```powershell
+tailscale serve --bg 8787
+```
+
+これで `https://<PC名>.<tailnet名>.ts.net/` が tailnet の中だけに公開されます（証明書も Tailscale が用意します）。設定は再起動後も残ります。
+iPhone の Safari でその URL を開き、共有 →「ホーム画面に追加」するとアプリのように使えます。
+
+Windows の localhost から WSL のサーバーに届かない場合は、`%UserProfile%\.wslconfig` に `networkingMode=mirrored` を入れてください（[deploy/windows/wslconfig.example](deploy/windows/wslconfig.example)）。
+
+ログインや操作で「bad origin」と出たら、ブラウザのアドレス欄の URL（例 `https://mypc.example-tailnet.ts.net`）を `allowedOrigins` に足してください（下の設定）。
+
+## 常駐化（PC を再起動しても自動で戻す）
+
+1. **WSL で systemd を有効にする**（[deploy/wsl/wsl.conf.example](deploy/wsl/wsl.conf.example)）
+
+   ```bash
+   sudo tee -a /etc/wsl.conf <<'CONF'
+   [boot]
+   systemd=true
+   CONF
+   ```
+
+   すでに `[boot]` がある場合は、その下に `systemd=true` を足してください。Windows 側で `wsl --shutdown` してから WSL を開き直します。
+
+2. **claude-deck をユーザーサービスにする**
+
+   ```bash
+   ./bin/claude-deck install-service      # ~/.config/systemd/user/claude-deck.service を書き出す
+   systemctl --user daemon-reload
+   systemctl --user enable --now claude-deck
+   sudo loginctl enable-linger "$USER"
+   ```
+
+   - サービスファイルには、今の node の絶対パスと今の `PATH` が書き込まれます（nvm などで入れた node / claude が見つかるように）
+   - `KillMode=process` なので、サービスを再起動しても tmux と Claude Code のセッションは止まりません
+   - ログ: `journalctl --user -u claude-deck -f`
+
+3. **WSL を止めないようにする**（Windows 側）
+   - `%UserProfile%\.wslconfig` に `vmIdleTimeout=-1`（[例](deploy/windows/wslconfig.example)）
+   - ログオン時に WSL を起こして動かし続けるタスクを登録（管理者の PowerShell）:
+
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\deploy\windows\register-task.ps1 -Distro Ubuntu
+     ```
+
+     `-Distro` は `wsl -l -q` で出る名前。外すときは `-Uninstall` を付けて実行
+
+4. **Tailscale** は Windows のサービスとして自動起動し、`tailscale serve --bg` の設定も残ります
+
+これで「Windows にログオン → タスクが WSL を起こす → systemd が claude-deck を起動」の順に戻ります。
+tmux のセッションは再起動で消えますが、一覧では「前回あり」と表示され、開くと `claude --continue` で直前の会話に戻れます。
+
+## 使い方
+
+- **一覧**：カードを押すと開きます。セッションがあればそのまま接続、無ければ「続きから / 新しく始める」を選べます。上の欄で名前を絞り込み、「入力待ち」「作業中」などで状態ごとに絞れます
+- **新規（＋）**：「空のフォルダ」（owner と名前、`git init` するか）か「clone」（`https://...`、`git@host:owner/repo`、`owner/repo`）。作ったらそのまま Claude Code が起動します。clone は ghq と同じ場所（`~/ghq/<host>/<owner>/<repo>`）に `git clone` します
+- **ターミナル**
+  - 下の入力欄に書いて「送信」で Claude に送ります（貼り付けとして送るので複数行もそのまま）。「貼る」は Enter を押さずに入れるだけ。PC では Ctrl+Enter でも送信
+  - キーの帯：Esc / Tab / ⇧Tab / ↑↓←→ / ⏎、「…」で ^C / 1 / 2 / 3 / / / ^O / ^L / Space。承認待ちのときは 1/2/3 が目立つ色になります
+  - スマホではターミナルを触ってもキーボードは出ません（日本語変換が崩れるため）。直接打ちたいときは ⌨ を押します
+  - 「履歴」で過去の出力をテキストで読めます（コピー可）
+  - 「終了」で tmux セッションを止めます（確認あり）。会話の記録は Claude Code 側に残ります
+  - A− / A+ で文字サイズ
+- **気づき**：タブのタイトルに入力待ちの数が出ます。開いていない別のプロジェクトが入力待ちになると、画面の上に小さく知らせが出ます（ページを開いている間だけ。プッシュ通知は次の段階）
+- WSL のターミナルから同じセッションに入るには: `tmux -L claude-deck attach -t <セッション名>`（`tmux -L claude-deck ls` で一覧）
+
+## 設定
+
+`~/.config/claude-deck/config.json`（無ければ既定値）。環境変数が優先されます。
+
+| キー | 環境変数 | 既定 | 説明 |
+|---|---|---|---|
+| `host` | `CLAUDE_DECK_HOST` | `127.0.0.1` | 待ち受けアドレス。ループバック以外は `allowRemoteBind` が必要 |
+| `port` | `CLAUDE_DECK_PORT` | `8787` | |
+| `ghqRoot` | `CLAUDE_DECK_GHQ_ROOT` | `~/ghq` | |
+| `defaultHost` | | `github.com` | 新規作成時の host フォルダ |
+| `defaultOwner` | `CLAUDE_DECK_DEFAULT_OWNER` | ユーザー名 | 新規作成時の owner の初期値 |
+| `tmuxSocket` | `CLAUDE_DECK_TMUX_SOCKET` | `claude-deck` | `tmux -L` の名前。普段の tmux とは別 |
+| `claudeCommand` | `CLAUDE_DECK_CLAUDE_COMMAND` | `claude` | 起動コマンド（例 `claude --permission-mode acceptEdits`） |
+| `allowRemoteBind` | `CLAUDE_DECK_ALLOW_REMOTE_BIND` | `false` | |
+| `allowedOrigins` | `CLAUDE_DECK_ALLOWED_ORIGINS`（カンマ区切り） | `[]` | 例 `["https://mypc.example-tailnet.ts.net"]` |
+| `secureCookie` | | `auto` | `auto` は X-Forwarded-Proto が https の時だけ Secure を付ける（`always` / `never` も可） |
+| `sessionTtlSeconds` | | `2592000` | ログインの有効期間 |
+| `pollIntervalMs` | | `2000` | tmux の状態を見る間隔 |
+| | `CLAUDE_DECK_DATA_DIR` | `~/.config/claude-deck` | 設定と秘密ファイルの場所 |
+| | `CLAUDE_DECK_PASSWORD_HASH` | | パスワードハッシュ（auth.json より優先） |
+
+例:
+
+```json
+{
+  "defaultOwner": "takoyakidath",
+  "allowedOrigins": ["https://mypc.example-tailnet.ts.net"]
+}
+```
+
+## 安全のためにしていること
+
+- 既定で 127.0.0.1 だけで待ち受け。外へは tailscale serve が tailnet の中だけに出す
+- パスワードは scrypt、クッキーは HMAC 署名・HttpOnly・SameSite=Strict（https なら Secure）
+- 状態を変える API と WebSocket は Origin を確認（よそのページからの操作を拒否）
+- hooks の受け口は別のトークンが必要
+- clone できる URL は https / ssh / `git@host:` / `owner/repo` だけ（`ext::` や `file://` などは拒否）。`git clone -- <url>` でオプションとして解釈されないようにしている
+- 秘密ファイルが他ユーザーから読める権限だと起動しない
+
+## 開発
+
+```bash
+npm ci
+npm run typecheck
+npm test     # build してから、本物の tmux と偽の claude で結合テスト
+```
+
+## 確認できていること / できていないこと
+
+- 確認済み（Linux コンテナ、tmux、Node 22）：ログイン、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除
+- **未確認**：Windows / WSL2 での常駐化の手順、Tailscale serve 越しの接続（Origin・Host の扱いを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone
