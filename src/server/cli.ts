@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { authPaths, loadSecrets, setPassword } from "./auth.ts";
 import { loadConfig } from "./config.ts";
 import { startServer } from "./server.ts";
+import { wslExposure } from "./wsl.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)); // dist/
 const HOOK_MARK = "# claude-deck-hook";
@@ -255,6 +256,27 @@ function doctor(): number {
   }
   line(hooks, "hooks", hooks ? "入っています" : "未設定（claude-deck install-hooks）。無くても動きますが状態判定が推測になります");
   line(true, "listen", `${cfg.host}:${cfg.port}`);
+
+  // Not pass/fail: just what someone who gets into claude-deck could reach on the Windows side.
+  const w = wslExposure(process.env, process.env.CLAUDE_DECK_PROC_ROOT ?? "/proc"); // override for tests
+  if (w.wsl) {
+    const info = (label: string, detail: string) => console.log(`-- ${label}: ${detail}`);
+    console.log("\nWindows 側への届き方（README の「WSL の守りを固める」を参照）");
+    info(
+      "Windows のプログラム実行",
+      w.interop === null ? "不明" : w.interop ? "できる（[interop] enabled=false で止められる）" : "できない",
+    );
+    info(
+      "Windows の PATH",
+      w.windowsPath.length > 0 ? `${w.windowsPath.length} 件入っている（[interop] appendWindowsPath=false で外せる）` : "入っていない",
+    );
+    info(
+      "Windows のドライブ",
+      w.drives.length === 0
+        ? "つながっていない"
+        : w.drives.map((d) => `${d.mountPoint}（${d.readOnly ? "読み取りのみ" : "読み書きできる"}）`).join(", "),
+    );
+  }
   return ok ? 0 : 1;
 }
 
