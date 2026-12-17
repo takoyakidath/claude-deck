@@ -6,6 +6,7 @@ Claude Code CLI を tmux 越しにブラウザ（スマホ優先）から操作�
 - ブラウザを閉じても tmux と Claude Code は動き続ける。開き直すとそのまま続き
 - PC を再起動したあとは、開くときに `claude --continue` で直前の会話から再開できる
 - 一覧で「作業中 / 承認待ち / 入力待ち / Claude停止 / セッションなし」が分かる（Claude Code の hooks を使用）
+- 開いていないプロジェクトが入力待ち・承認待ちになったら、iPhone や PC にプッシュ通知（Web Push）
 - スマホ用に特殊キーの帯（Esc、Tab、⇧Tab、矢印、Enter、Ctrl+C、1/2/3 など）と、日本語が打ちやすい入力欄
 
 Claude Code 自体の機能（会話の継続、CLAUDE.md、承認フロー）は作り直していません。ターミナルの中身はそのままの Claude Code です。
@@ -146,8 +147,21 @@ tmux のセッションは再起動で消えますが、一覧では「前回あ
   - 「履歴」で過去の出力をテキストで読めます（コピー可）
   - 「終了」で tmux セッションを止めます（確認あり）。会話の記録は Claude Code 側に残ります
   - A− / A+ で文字サイズ
-- **気づき**：タブのタイトルに入力待ちの数が出ます。開いていない別のプロジェクトが入力待ちになると、画面の上に小さく知らせが出ます（ページを開いている間だけ。プッシュ通知は次の段階）
+- **気づき**：タブのタイトルに入力待ちの数が出ます。開いていない別のプロジェクトが入力待ちになると、画面の上に小さく知らせが出ます。ページを閉じていても知りたいときは、下のプッシュ通知を使います
 - WSL のターミナルから同じセッションに入るには: `tmux -L claude-deck attach -t <セッション名>`（`tmux -L claude-deck ls` で一覧）
+
+## プッシュ通知
+
+Claude が返事を終えたとき（入力待ち）と、承認を求めたとき（承認待ち）に、登録した端末へ通知します。
+
+- **iPhone**：iOS 16.4 以降で、Safari の共有から「ホーム画面に追加」し、**ホーム画面のアイコンから開いたときだけ**使えます。Safari のタブのままでは使えません
+- **https が必要**です。`tailscale serve` の `https://...ts.net` の URL から開いてください（`http://localhost` では iPhone は登録できません）
+- 一覧の右上の 🔔 から「この端末で通知をオンにする」→ 許可 →「テスト通知」で届くか確かめます。端末ごとに登録します
+- 通知が来ないとき：そのプロジェクトのターミナルを画面に出している端末があると送りません（見ているので）。同じプロジェクトは 20 秒に1回まで（`pushCooldownSeconds`）。hooks を入れていないと送りません（推測の状態では送らない）
+- 通知の本文には Claude の最後の返事の1行目が入ります。中身は暗号化されて Apple / Google などの配信サーバーを通るので、配信サーバーには読めません。入れたくなければ `pushIncludeMessage` を `false` にしてください
+- 配信用の鍵（VAPID）は `~/.config/claude-deck/vapid.json`、登録した端末は `push-subscriptions.json` に保存されます（どちらも権限 600）。鍵を作り直すと、全端末で登録し直しが必要です
+- Apple の配信サーバーが `BadJwtToken` で断る場合は、`pushSubject` に自分のメールアドレスを `mailto:` 付きで入れてみてください（既定は `mailto:claude-deck@example.com`）
+- 送り先は Apple・Google・Mozilla・Microsoft の配信サーバーだけに限っています（ほかの URL への送信を頼まれても送りません）
 
 ## 設定
 
@@ -167,6 +181,9 @@ tmux のセッションは再起動で消えますが、一覧では「前回あ
 | `secureCookie` | | `auto` | `auto` は X-Forwarded-Proto が https の時だけ Secure を付ける（`always` / `never` も可） |
 | `sessionTtlSeconds` | | `2592000` | ログインの有効期間 |
 | `pollIntervalMs` | | `2000` | tmux の状態を見る間隔 |
+| `pushSubject` | `CLAUDE_DECK_PUSH_SUBJECT` | `mailto:claude-deck@example.com` | 配信サーバーに伝える連絡先（`mailto:` か `https://`） |
+| `pushIncludeMessage` | `CLAUDE_DECK_PUSH_INCLUDE_MESSAGE` | `true` | 通知に Claude の返事の1行目を入れる |
+| `pushCooldownSeconds` | | `20` | 同じプロジェクトから続けて通知しない秒数 |
 | | `CLAUDE_DECK_DATA_DIR` | `~/.config/claude-deck` | 設定と秘密ファイルの場所 |
 | | `CLAUDE_DECK_PASSWORD_HASH` | | パスワードハッシュ（auth.json より優先） |
 
@@ -198,5 +215,5 @@ npm test     # build してから、本物の tmux と偽の claude で結合テ
 
 ## 確認できていること / できていないこと
 
-- 確認済み（Linux コンテナ、tmux、Node 22）：ログイン、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除
-- **未確認**：Windows / WSL2 での常駐化の手順、Tailscale serve 越しの接続（Origin・Host の扱いを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone
+- 確認済み（Linux コンテナ、tmux、Node 22）：ログイン、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
+- **未確認**：Windows / WSL2 での常駐化の手順、Tailscale serve 越しの接続（Origin・Host の扱いを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き

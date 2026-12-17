@@ -400,3 +400,10 @@ header .spacer {
 .toast.error {
   border-color: #a23b3b;
 }
+
+.hint {
+  color: var(--muted, #9aa3b2);
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 8px 0;
+}

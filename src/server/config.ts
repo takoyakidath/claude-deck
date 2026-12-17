@@ -28,6 +28,12 @@ export interface Config {
   sessionTtlSeconds: number;
   /** State poll interval in milliseconds. */
   pollIntervalMs: number;
+  /** Web Push: contact sent to the push services in the VAPID token (mailto: or https:). */
+  pushSubject: string;
+  /** Web Push: include the first line of Claude's last reply in the notification. */
+  pushIncludeMessage: boolean;
+  /** Web Push: seconds before the same session may notify again. */
+  pushCooldownSeconds: number;
 }
 
 export function expandHome(p: string): string {
@@ -71,6 +77,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedOrigins: [],
     sessionTtlSeconds: 30 * 24 * 3600,
     pollIntervalMs: 2000,
+    pushSubject: "mailto:claude-deck@example.com",
+    pushIncludeMessage: true,
+    pushCooldownSeconds: 20,
     ...file,
   };
   cfg.dataDir = dataDir;
@@ -84,6 +93,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (remote !== undefined) cfg.allowRemoteBind = remote;
   if (env.CLAUDE_DECK_ALLOWED_ORIGINS) {
     cfg.allowedOrigins = env.CLAUDE_DECK_ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  if (env.CLAUDE_DECK_PUSH_SUBJECT) cfg.pushSubject = env.CLAUDE_DECK_PUSH_SUBJECT;
+  const inc = envBool(env.CLAUDE_DECK_PUSH_INCLUDE_MESSAGE);
+  if (inc !== undefined) cfg.pushIncludeMessage = inc;
+  if (!/^(mailto:|https:\/\/)/.test(cfg.pushSubject)) {
+    throw new Error(`pushSubject must start with mailto: or https:// (got ${cfg.pushSubject})`);
   }
   cfg.ghqRoot = path.resolve(expandHome(cfg.ghqRoot));
   if (!Number.isInteger(cfg.port) || cfg.port < 0 || cfg.port > 65535) {

@@ -9,7 +9,7 @@ fs.rmSync(dist, { recursive: true, force: true });
 fs.mkdirSync(path.join(dist, "web"), { recursive: true });
 
 const node = { bundle: true, platform: "node", format: "esm", target: "node20", sourcemap: true, logLevel: "warning" };
-await build({ ...node, entryPoints: [path.join(root, "src/server/cli.ts")], outfile: path.join(dist, "cli.js"), external: ["node-pty", "ws"] });
+await build({ ...node, entryPoints: [path.join(root, "src/server/cli.ts")], outfile: path.join(dist, "cli.js"), external: ["node-pty", "ws", "web-push"] });
 await build({ ...node, entryPoints: [path.join(root, "src/hook/hook.ts")], outfile: path.join(dist, "hook.js") });
 await build({
   entryPoints: [path.join(root, "src/web/app.ts")],
@@ -22,7 +22,7 @@ await build({
   sourcemap: true,
   logLevel: "warning",
 });
-for (const f of ["index.html", "manifest.webmanifest", "icon.svg", "icon-180.png"]) {
+for (const f of ["index.html", "manifest.webmanifest", "icon.svg", "icon-180.png", "sw.js"]) {
   fs.copyFileSync(path.join(root, "src/web", f), path.join(dist, "web", f));
 }
 console.log("built dist/");

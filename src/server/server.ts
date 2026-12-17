@@ -25,7 +25,8 @@ import {
   scanProjects,
   type Project,
 } from "./projects.ts";
-import { StateStore, type HookEvent } from "./state.ts";
+import { PushService, type PushPayload } from "./push.ts";
+import { StateStore, needsAttention, type HookEvent } from "./state.ts";
 import { Tmux, sessionNameFor } from "./tmux.ts";
 
 const MAX_BODY = 256 * 1024;
@@ -36,7 +37,15 @@ export interface DeckServer {
   url: string;
 }
 
-export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?: string; log?: (m: string) => void } = {}): Promise<DeckServer> {
+export interface ServerOptions {
+  webDir?: string;
+  log?: (m: string) => void;
+  /** Tests only: push host allowlist and extra web-push options. */
+  pushHostSuffixes?: string[];
+  pushSendExtra?: Record<string, unknown>;
+}
+
+export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOptions = {}): Promise<DeckServer> {
   const log = opts.log ?? ((m: string) => console.log(`[claude-deck] ${m}`));
   if (!secrets.passwordHash) {
     throw new Error("パスワードが未設定です。先に `claude-deck set-password` を実行してください。");
@@ -52,6 +61,33 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?
   const tmux = new Tmux(cfg.tmuxSocket);
   const store = new StateStore(cfg.dataDir);
   const throttle = new LoginThrottle();
+  const push = new PushService(cfg.dataDir, cfg.pushSubject, opts.pushHostSuffixes, opts.pushSendExtra, log);
+  /** Terminal sockets per session, with whether that page is on screen. */
+  const viewers = new Map<string, Map<WebSocket, boolean>>();
+  const lastPush = new Map<string, number>();
+
+  function someoneWatching(session: string): boolean {
+    for (const visible of viewers.get(session)?.values() ?? []) if (visible) return true;
+    return false;
+  }
+
+  function notifyIfNeeded(session: string, prev: ReturnType<StateStore["hookState"]>, next: ReturnType<StateStore["applyHook"]>, message?: string): void {
+    if (!needsAttention(prev, next) || push.count() === 0 || someoneWatching(session)) return;
+    const now = Date.now();
+    if (now - (lastPush.get(session) ?? 0) < cfg.pushCooldownSeconds * 1000) return;
+    lastPush.set(session, now);
+    const projectId = store.projectOf(session);
+    const name = projectId ? projectId.split("/").slice(1).join("/") : session;
+    const what = next === "waiting_permission" ? "承認待ち" : "入力待ち";
+    const detail = cfg.pushIncludeMessage && message ? message.split("\n")[0].slice(0, 120) : "";
+    const payload: PushPayload = {
+      title: `${name}：${what}`,
+      body: detail || (next === "waiting_permission" ? "Claude が確認を求めています" : "Claude の作業が終わりました"),
+      tag: `deck-${session}`,
+      url: projectId ? `/#/p/${encodeURIComponent(projectId)}` : "/",
+    };
+    void push.send(payload).catch((e) => log(`push failed: ${(e as Error).message}`));
+  }
   /** URL the hook script in each tmux session posts to; set once the port is known. */
   let baseUrl = "";
 
@@ -190,6 +226,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?
     ".png": "image/png",
     ".webmanifest": "application/manifest+json",
     ".json": "application/json",
+    ".map": "application/json",
   };
 
   function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): void {
@@ -202,8 +239,8 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?
     const host = requestHost(req) ?? "";
     res.writeHead(200, {
       "Content-Type": STATIC_TYPES[path.extname(file)] ?? "application/octet-stream",
-      "Cache-Control": rel === "index.html" ? "no-cache" : "public, max-age=300",
-      "Content-Security-Policy": `default-src 'self'; connect-src 'self' ws://${host} wss://${host}; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      "Cache-Control": rel === "index.html" || rel === "sw.js" ? "no-cache" : "public, max-age=300",
+      "Content-Security-Policy": `default-src 'self'; connect-src 'self' ws://${host} wss://${host}; img-src 'self' data:; style-src 'self' 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
       "X-Frame-Options": "DENY",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
@@ -238,7 +275,9 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?
         notificationType: typeof body.notificationType === "string" ? body.notificationType : undefined,
         message: typeof body.message === "string" ? body.message.slice(0, 300) : undefined,
       };
+      const prev = store.hookState(session);
       const st = store.applyHook(ev);
+      notifyIfNeeded(session, prev, st, ev.event === "Stop" ? ev.message : undefined);
       return send(res, 200, { ok: true, state: st });
     }
 
@@ -268,6 +307,30 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?
 
     if (p === "/api/me" && method === "GET") {
       return send(res, 200, { ok: true, defaultOwner: cfg.defaultOwner, defaultHost: cfg.defaultHost, ghqRoot: cfg.ghqRoot });
+    }
+
+    // ---- Web Push ----
+    if (p === "/api/push" && method === "GET") {
+      const endpoint = url.searchParams.get("endpoint") ?? "";
+      return send(res, 200, { publicKey: push.publicKey, subscribed: endpoint ? push.has(endpoint) : false, count: push.count() });
+    }
+    if (p === "/api/push/subscribe" && method === "POST") {
+      const body = await readJson(req);
+      const err = push.add(body.subscription, String(req.headers["user-agent"] ?? ""));
+      if (err) return send(res, 400, { error: err });
+      return send(res, 200, { ok: true, count: push.count() });
+    }
+    if (p === "/api/push/unsubscribe" && method === "POST") {
+      const body = await readJson(req);
+      push.remove(String(body.endpoint ?? ""));
+      return send(res, 200, { ok: true, count: push.count() });
+    }
+    if (p === "/api/push/test" && method === "POST") {
+      const body = await readJson(req);
+      const endpoint = String(body.endpoint ?? "");
+      if (!push.has(endpoint)) return send(res, 400, { error: "この端末は通知に登録されていません" });
+      const r = await push.send({ title: "claude-deck", body: "テスト通知です", tag: "deck-test", url: "/" }, endpoint);
+      return send(res, r.sent ? 200 : 502, r.sent ? { ok: true } : { error: "送信に失敗しました（サーバーのログを確認してください）" });
     }
 
     if (p === "/api/projects" && method === "GET") {
@@ -384,6 +447,9 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?
     delete env.TMUX;
     if (!env.LANG && !env.LC_ALL) env.LANG = "C.UTF-8";
     const term = pty.spawn("tmux", tmux.attachArgs(name), { name: "xterm-256color", cols, rows, cwd: process.env.HOME, env });
+    const watchers = viewers.get(name) ?? new Map<WebSocket, boolean>();
+    viewers.set(name, watchers);
+    watchers.set(ws, true);
     term.onData((d) => {
       if (ws.readyState === ws.OPEN) ws.send(d);
     });
@@ -400,11 +466,15 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: { webDir?
       if (msg.t === "i" && typeof msg.d === "string") {
         term.write(msg.d);
         if (/[\r1-9]/.test(msg.d)) store.noteUserInput(name);
+      } else if (msg.t === "v") {
+        watchers.set(ws, (msg as { v?: unknown }).v === true);
       } else if (msg.t === "r") {
         term.resize(clamp(Number(msg.c), 20, 500, cols), clamp(Number(msg.r), 5, 300, rows));
       }
     });
     ws.on("close", () => {
+      watchers.delete(ws);
+      if (watchers.size === 0) viewers.delete(name);
       try {
         term.kill();
       } catch {
