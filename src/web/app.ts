@@ -663,20 +663,41 @@ function showTerminal(projectId: string): void {
     },
     "⌨",
   );
-  const fontBtn = (delta: number, label: string) =>
-    h(
-      "button",
-      {
-        class: "icon small",
-        onclick: () => {
-          const size = Math.min(24, Math.max(8, prefs.fontSize + delta));
-          prefs.fontSize = size;
-          term.options.fontSize = size;
-          fitSoon();
-        },
-      },
-      label,
+  const changeFont = (delta: number) => {
+    const size = Math.min(24, Math.max(8, prefs.fontSize + delta));
+    prefs.fontSize = size;
+    term.options.fontSize = size;
+    fitSoon();
+  };
+  const fontBtn = (delta: number, label: string) => h("button", { class: "icon small wide-only", onclick: () => changeFont(delta) }, label);
+
+  // On phones the header has room for the name, state, countdown and keyboard toggle only;
+  // the rest sits in this menu.
+  function showTerminalMenu(): void {
+    const b = activeBlock();
+    const go = (fn: () => void) => () => {
+      m.close();
+      fn();
+    };
+    const m = sheet(
+      project?.repo ?? projectId,
+      h(
+        "div",
+        { class: "menu" },
+        h(
+          "div",
+          { class: "menu-row" },
+          h("span", { class: "muted" }, "文字の大きさ"),
+          h("button", { onclick: () => changeFont(-1) }, "A−"),
+          h("button", { onclick: () => changeFont(1) }, "A+"),
+        ),
+        h("button", { onclick: go(() => void showUsage()) }, b ? `使用量（5時間枠 あと ${duration(b.left)}）` : "使用量"),
+        h("button", { onclick: go(() => (location.hash = "#/browser")) }, "🌐 ブラウザ"),
+        h("button", { onclick: go(() => project && showHistory(project)) }, "履歴"),
+        h("button", { class: "danger", onclick: go(() => project && confirmKill(project)) }, "終了"),
+      ),
     );
+  }
 
   const view = h(
     "div",
@@ -692,9 +713,10 @@ function showTerminal(projectId: string): void {
       fontBtn(-1, "A−"),
       fontBtn(1, "A+"),
       directBtn,
-      h("button", { class: "icon small", title: "ブラウザ", onclick: () => (location.hash = "#/browser") }, "🌐"),
-      h("button", { class: "icon small", title: "履歴", onclick: () => project && showHistory(project) }, "履歴"),
-      h("button", { class: "icon small danger", title: "終了", onclick: () => project && confirmKill(project) }, "終了"),
+      h("button", { class: "icon small wide-only", title: "ブラウザ", onclick: () => (location.hash = "#/browser") }, "🌐"),
+      h("button", { class: "icon small wide-only", title: "履歴", onclick: () => project && showHistory(project) }, "履歴"),
+      h("button", { class: "icon small danger wide-only", title: "終了", onclick: () => project && confirmKill(project) }, "終了"),
+      h("button", { class: "icon small narrow-only", title: "メニュー", onclick: showTerminalMenu }, "⋯"),
     ),
     termEl,
     choicesEl,

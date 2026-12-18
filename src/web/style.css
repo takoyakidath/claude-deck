@@ -721,9 +721,35 @@ header .spacer {
 .usage-chip.hidden {
   display: none;
 }
-/* The terminal header is already full on phones: show the countdown only where it fits. */
-@media (max-width: 520px) {
-  .usage-chip {
+/* ---- terminal header: on phones the less used buttons move into the ⋯ menu ---- */
+.narrow-only {
+  display: none;
+}
+@media (max-width: 560px) {
+  .wide-only {
     display: none;
   }
+  .narrow-only {
+    display: inline-block;
+  }
+}
+.menu {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+.menu > button {
+  text-align: left;
+  padding: 12px 14px;
+}
+.menu-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.menu-row .muted {
+  flex: 1;
+}
+.menu-row button {
+  min-width: 64px;
 }
