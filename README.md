@@ -7,6 +7,7 @@ Claude Code CLI を tmux 越しにブラウザ（スマホ優先）から操作�
 - PC を再起動したあとは、開くときに `claude --continue` で直前の会話から再開できる
 - 一覧で「作業中 / 承認待ち / 入力待ち / Claude停止 / セッションなし」が分かる（Claude Code の hooks を使用）
 - 開いていないプロジェクトが入力待ち・承認待ちになったら、iPhone や PC にプッシュ通知（Web Push）
+- 一覧の 📊 で使用量の表：今の5時間枠（残り時間・内訳）、期間・日・プロジェクト・モデルごとのトークン数。このPCの `~/.claude/projects` の記録から数える推定で、プランの上限に対する % は Claude Code の `/usage` で見る
 - スマホ用に特殊キーの帯（Esc、Tab、⇧Tab、矢印、Enter、Ctrl+C、1/2/3 など）と、日本語が打ちやすい入力欄
 
 Claude Code 自体の機能（会話の継続、CLAUDE.md、承認フロー）は作り直していません。ターミナルの中身はそのままの Claude Code です。

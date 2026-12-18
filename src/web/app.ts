@@ -270,6 +270,7 @@ function showList(): void {
       "header",
       {},
       h("h1", {}, "claude-deck"),
+      h("button", { class: "icon", title: "使用量", onclick: () => void showUsage() }, "📊"),
       h("button", { class: "icon", title: "ブラウザ", onclick: () => (location.hash = "#/browser") }, "🌐"),
       h("button", { class: "icon", title: "通知", onclick: () => void showPushSheet() }, "🔔"),
       h("button", { class: "icon", title: "ログイン", onclick: () => showAccountSheet() }, "🔑"),
@@ -755,6 +756,136 @@ async function showSkills(p: ProjectView, put: (text: string, hint: string) => v
       h("button", { onclick: () => pick("/plugin", "") }, "Skill を入れる（/plugin）"),
     ),
   );
+}
+
+// ---------- usage ----------
+interface UsageTokens {
+  input: number;
+  output: number;
+  cacheCreate: number;
+  cacheRead: number;
+  messages: number;
+}
+interface UsageRow extends UsageTokens {
+  label: string;
+}
+interface UsageReport {
+  now: number;
+  block: (UsageTokens & { start: number; end: number; lastAt: number }) | null;
+  periods: UsageRow[];
+  byProject: UsageRow[];
+  byModel: UsageRow[];
+  daily: UsageRow[];
+  files: number;
+}
+
+const usageTotal = (t: UsageTokens) => t.input + t.output + t.cacheCreate + t.cacheRead;
+
+/** 987 → "987", 12_345 → "12.3K", 4_560_000 → "4.56M". */
+function compact(n: number): string {
+  if (n < 1000) return String(n);
+  const [v, unit] = n < 1e6 ? [n / 1e3, "K"] : n < 1e9 ? [n / 1e6, "M"] : [n / 1e9, "B"];
+  return `${v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v)}${unit}`;
+}
+
+function hhmm(t: number): string {
+  const d = new Date(t);
+  return `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function duration(ms: number): string {
+  const m = Math.max(0, Math.round(ms / 60000));
+  return m >= 60 ? `${Math.floor(m / 60)}時間${m % 60 ? `${m % 60}分` : ""}` : `${m}分`;
+}
+
+/** A table with a bar per row sized by the row's total, the largest row filling the track. */
+function usageTable(head: string, rows: UsageRow[], labelOf: (r: UsageRow) => string = (r) => r.label): HTMLElement {
+  const max = Math.max(1, ...rows.map(usageTotal));
+  return h(
+    "table",
+    { class: "usage-table" },
+    h("thead", {}, h("tr", {}, h("th", {}, head), h("th", { class: "num" }, "合計"), h("th", { class: "num" }, "出力"), h("th", { class: "num" }, "回数"))),
+    h(
+      "tbody",
+      {},
+      ...rows.map((r) => {
+        const total = usageTotal(r);
+        const bar = h("span", { class: "usage-bar" });
+        bar.style.width = `${total ? Math.max(2, (total / max) * 100) : 0}%`;
+        return h(
+          "tr",
+          { class: total ? "" : "zero", title: `入力 ${r.input.toLocaleString()} / キャッシュ作成 ${r.cacheCreate.toLocaleString()} / キャッシュ読み ${r.cacheRead.toLocaleString()} / 出力 ${r.output.toLocaleString()}` },
+          h("td", { class: "usage-label" }, h("span", { class: "usage-name" }, labelOf(r)), h("span", { class: "usage-track" }, bar)),
+          h("td", { class: "num strong" }, total ? compact(total) : "–"),
+          h("td", { class: "num" }, r.output ? compact(r.output) : "–"),
+          h("td", { class: "num" }, r.messages ? r.messages.toLocaleString() : "–"),
+        );
+      }),
+    ),
+  );
+}
+
+function usageBlockCard(r: UsageReport): HTMLElement {
+  const b = r.block;
+  if (!b) {
+    return h(
+      "div",
+      { class: "usage-card" },
+      h("div", { class: "usage-card-head" }, h("span", {}, "今の5時間枠"), h("span", { class: "badge s-none" }, "使っていません")),
+      h("p", { class: "muted small" }, "直近5時間に Claude とのやりとりがありません。次に送ったときから新しい枠が始まります。"),
+    );
+  }
+  const elapsed = Math.min(1, Math.max(0, (r.now - b.start) / (b.end - b.start)));
+  const fill = h("span", { class: "usage-time-fill" });
+  fill.style.width = `${elapsed * 100}%`;
+  const tile = (label: string, n: number) => h("div", { class: "usage-tile" }, h("span", { class: "muted small" }, label), h("span", { class: "usage-tile-num" }, compact(n)));
+  return h(
+    "div",
+    { class: "usage-card" },
+    h("div", { class: "usage-card-head" }, h("span", {}, "今の5時間枠"), h("span", { class: "badge s-working" }, `あと ${duration(b.end - r.now)}`)),
+    h("div", { class: "usage-big" }, h("span", { class: "usage-big-num" }, compact(usageTotal(b))), h("span", { class: "muted" }, ` トークン · ${b.messages.toLocaleString()} 回`)),
+    h("div", { class: "usage-time" }, fill),
+    h("div", { class: "usage-time-labels muted small" }, h("span", {}, `${hhmm(b.start)} 開始`), h("span", {}, `最後 ${hhmm(b.lastAt)}`), h("span", {}, `${hhmm(b.end)} リセット`)),
+    h("div", { class: "usage-tiles" }, tile("入力", b.input), tile("出力", b.output), tile("キャッシュ作成", b.cacheCreate), tile("キャッシュ読み", b.cacheRead)),
+  );
+}
+
+async function showUsage(): Promise<void> {
+  const body = h("div", { class: "usage" }, h("p", { class: "muted" }, "読み込み中…"));
+  const s = sheet("使用量", body);
+  const WEEK = ["日", "月", "火", "水", "木", "金", "土"];
+  const dayOf = (r: UsageRow) => {
+    const [y, m, d] = r.label.split("-").map(Number);
+    return `${m}/${d}（${WEEK[new Date(y, m - 1, d).getDay()]}）`;
+  };
+  async function load(): Promise<void> {
+    let r: UsageReport;
+    try {
+      r = await api<UsageReport>("/api/usage");
+    } catch (e) {
+      s.close();
+      handleError(e);
+      return;
+    }
+    body.replaceChildren(
+      usageBlockCard(r),
+      h("h3", {}, "期間ごと"),
+      usageTable("期間", r.periods),
+      h("h3", {}, "日ごと（直近7日）"),
+      usageTable("日", [...r.daily].reverse(), dayOf),
+      h("h3", {}, "プロジェクトごと（直近7日）"),
+      r.byProject.length ? usageTable("プロジェクト", r.byProject) : h("p", { class: "muted small" }, "記録がありません"),
+      h("h3", {}, "モデルごと（直近7日）"),
+      r.byModel.length ? usageTable("モデル", r.byModel) : h("p", { class: "muted small" }, "記録がありません"),
+      h(
+        "p",
+        { class: "muted small" },
+        `このPCの Claude Code の記録（~/.claude/projects、${r.files} ファイル）から数えたトークン数です。合計＝入力＋出力＋キャッシュ作成＋キャッシュ読み。5時間枠は最初のやりとりの時刻から数えた推定です。プランの上限に対する割合は、ターミナルで /usage を打つと Claude Code 自身が出します。行を長押し（マウスなら重ねる）と内訳が出ます。`,
+      ),
+      h("div", { class: "actions" }, h("button", { onclick: () => void load() }, "更新")),
+    );
+  }
+  await load();
 }
 
 function confirmKill(p: ProjectView): void {
