@@ -28,6 +28,7 @@ import {
 } from "./projects.ts";
 import { PushService, type PushPayload } from "./push.ts";
 import { listSkills } from "./skills.ts";
+import { usageReport } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { StateStore, needsAttention, type HookEvent } from "./state.ts";
 import { Tmux, sessionNameFor } from "./tmux.ts";
@@ -458,6 +459,10 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
       if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
       return send(res, 200, { skills: listSkills(proj.path) });
+    }
+
+    if (p === "/api/usage" && method === "GET") {
+      return send(res, 200, usageReport(cfg.ghqRoot));
     }
 
     if (p === "/api/sessions" && method === "POST") {

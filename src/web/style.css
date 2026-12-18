@@ -123,6 +123,10 @@ header h1 {
   font-size: 18px;
   margin: 0;
   flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 header .name {
   font-weight: 600;
@@ -555,4 +559,126 @@ header .spacer {
 }
 .screen-status:empty {
   display: none;
+}
+
+/* ---- usage sheet ---- */
+.usage h3 {
+  font-size: 14px;
+  margin: 18px 0 6px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.usage-card {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-top: 8px;
+}
+.usage-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 600;
+}
+.usage-big {
+  margin: 6px 0 8px;
+}
+.usage-big-num {
+  font-size: 30px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.usage-time {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--panel2);
+  overflow: hidden;
+}
+.usage-time-fill {
+  display: block;
+  height: 100%;
+  background: var(--working);
+}
+.usage-time-labels {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+}
+.usage-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-top: 10px;
+}
+@media (max-width: 480px) {
+  .usage-tiles {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+.usage-tile {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+.usage-tile-num {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-table th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.usage-table td {
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.usage-table tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.02);
+}
+.usage-table tr.zero td {
+  color: var(--muted);
+}
+.usage-table .num {
+  text-align: right;
+  white-space: nowrap;
+  width: 1%;
+}
+.usage-table .strong {
+  font-weight: 600;
+}
+.usage-label {
+  min-width: 0;
+}
+.usage-name {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.usage-track {
+  display: block;
+  height: 4px;
+  margin-top: 3px;
+  border-radius: 2px;
+  background: var(--panel2);
+}
+.usage-bar {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
 }
