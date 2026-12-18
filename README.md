@@ -156,6 +156,44 @@ tailnet の中のだれでもログイン画面までは来られます。自分
 これで「Windows にログオン → タスクが WSL を起こす → systemd が claude-deck を起動」の順に戻ります。
 tmux のセッションは再起動で消えますが、一覧では「前回あり」と表示され、開くと `claude --continue` で直前の会話に戻れます。
 
+## 夜や使っていないときの負荷
+
+- 一覧も端末も開いていない状態が 2 分続くと、claude-deck は tmux を見る間隔を 2 秒から 30 秒に延ばします（`idlePollAfterSeconds` / `idlePollIntervalMs`）。開くとすぐ最新の状態を取り直して元に戻ります。hooks からの知らせはいつでもすぐ届くので、通知は遅れません
+- ただ、claude-deck 自身の負荷はもともと小さく（2 秒ごとに `tmux list-panes` を 1 回）、これで目に見えて静かになるとは限りません。メモリの大半を使っているのは、開いたままの Claude Code のセッションと、`vmIdleTimeout=-1` で止まらない WSL の VM です
+- 寝る前に、もう使わないプロジェクトを開いて上の「終了」で閉じると、そのぶんのメモリが空きます。会話は残るので、次に開くと `--continue` で戻れます
+- `.wslconfig` で WSL が使うメモリの上限（`memory=`）と、使い終わったキャッシュを Windows に返す設定（`[experimental] autoMemoryReclaim=dropCache`）を入れられます（[例](deploy/windows/wslconfig.example)）。上限を小さくしすぎると Claude Code が落ちるので、様子を見ながら決めてください
+- **未確認**：実機でのメモリ使用量やファンの音が、これでどれだけ変わるかは測っていません
+
+## WSL の守りを固める（任意）
+
+WSL は Windows から切り離された箱ではありません。初期設定のままだと、WSL の中のシェルから次のことができます。claude-deck に入られたら、同じことをされると考えてください。
+
+- `/mnt/c` から C ドライブを読み書きする
+- `powershell.exe` などの Windows のプログラムを動かす
+- `networkingMode=mirrored` なので、Windows の localhost で待ち受けているサービスにつなぐ
+
+`/etc/wsl.conf` で減らせます（[例](deploy/wsl/wsl.conf.example)）。変えたら Windows 側で `wsl --shutdown` してから開き直し、`./bin/claude-deck doctor` の最後の「Windows 側への届き方」で反映されたか確かめてください。
+
+| 設定 | 止まること | できなくなること |
+|---|---|---|
+| `[interop] enabled=false` | WSL から Windows のプログラムを起動する | WSL から `code .`・`explorer.exe .`・`clip.exe` を使う。Windows の Git Credential Manager を WSL の git から使う設定だと push できなくなる（WSL 側で `gh auth login` などに切り替える）。Claude Code のログインでブラウザが自動で開かなくなる（表示される URL を手で開く） |
+| `[interop] appendWindowsPath=false` | Windows の PATH が WSL に入る | 上と同じく Windows のコマンドを名前だけで呼ぶこと |
+| `[automount] enabled=false` | C: などが `/mnt/c` につながる | WSL から Windows のファイルを読む・書くこと（Claude Code に Windows 側のフォルダを触らせる使い方） |
+
+Windows のファイルを読めれば十分なら、自動接続を切ったうえで `/etc/fstab` に読み取り専用でつなぐ手もあります（**未確認**。手元の WSL で試していません）。
+
+```
+C: /mnt/c drvfs ro,metadata 0 0
+```
+
+ほかの選択肢と、効かないこと:
+
+- **claude-deck 専用のディストリビューションを分ける**：`wsl.conf` はディストリビューションごとなので、claude-deck と Claude Code だけを入れた別の Ubuntu で上の設定をすべて入れ、普段使いの Ubuntu はそのままにできます。いちばん分けやすい形です。その場合 `register-task.ps1 -Distro <新しい名前>` で登録し直してください
+- **ネットワーク**：`networkingMode=mirrored` は tailscale serve（Windows 側）から claude-deck に届くために使っているので、外すとそのままでは動きません。Windows の localhost にパスワード無しのサービスを置かないようにしてください
+- **sudo**：WSL の中で sudo できる人は `/etc/wsl.conf` を書き戻せます（次の起動から効く）。これは「入られても Windows まで届きにくくする」ためのもので、完全な壁ではありません
+
+常駐化への影響：`register-task.ps1` は Windows 側から `wsl.exe` を呼ぶだけ、tailscale serve も Windows 側で動くので、上の設定を入れても止まりません（Windows から WSL への方向は変わらないため）。systemd とユーザーサービスにも関係しません。**未確認**：実機で `wsl --shutdown` 後に自動で戻るところまでは試していません。
+
 ## 使い方
 
 - **一覧**：カードを押すと開きます。セッションがあればそのまま接続、無ければ「続きから / 新しく始める」を選べます。上の欄で名前を絞り込み、「入力待ち」「作業中」などで状態ごとに絞れます
@@ -265,6 +303,8 @@ Claude が返事を終えたとき（入力待ち）と、承認を求めたと�
 | `allowedTailscaleUsers` | `CLAUDE_DECK_ALLOWED_TAILSCALE_USERS`（カンマ区切り） | `[]`（オフ） | 入ってよい Tailscale のログイン名。上の「Tailscale のアカウントで絞る」 |
 | `sessionTtlSeconds` | `CLAUDE_DECK_SESSION_TTL_SECONDS` | `604800`（7日） | ログインの有効期間（60 以上） |
 | `pollIntervalMs` | | `2000` | tmux の状態を見る間隔 |
+| `idlePollAfterSeconds` | | `120` | だれも見ていない状態がこの秒数続いたら、見る間隔を延ばす |
+| `idlePollIntervalMs` | | `30000` | だれも見ていないときの間隔 |
 | `pushSubject` | `CLAUDE_DECK_PUSH_SUBJECT` | `mailto:claude-deck@example.com` | 配信サーバーに伝える連絡先（`mailto:` か `https://`） |
 | `pushIncludeMessage` | `CLAUDE_DECK_PUSH_INCLUDE_MESSAGE` | `true` | 通知に Claude の返事の1行目を入れる |
 | `pushCooldownSeconds` | | `20` | 同じプロジェクトから続けて通知しない秒数 |
@@ -308,5 +348,5 @@ npm test     # build してから、本物の tmux と偽の claude で結合テ
 
 ## 確認できていること / できていないこと
 
-- 確認済み（Linux コンテナ、tmux、Node 22）：ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、ブラウザの起動・止まったときの再起動・タブ一覧・画面の中継とタップ/スクロール/文字/キーの受け渡し・http/https 以外を開かないこと（本物の Chromium の代わりに、同じ DevTools の呼び出しに答える偽物で確認）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
-- **未確認**：Windows / WSL2 での常駐化の手順、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き
+- 確認済み（Linux コンテナ、tmux、Node 22）：だれも見ていないときに tmux を見る間隔を延ばし、次に開いたときに最新の状態を取り直すこと、`doctor` の「Windows 側への届き方」の表示（WSL の /proc をまねたファイルで確認）、ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、ブラウザの起動・止まったときの再起動・タブ一覧・画面の中継とタップ/スクロール/文字/キーの受け渡し・http/https 以外を開かないこと（本物の Chromium の代わりに、同じ DevTools の呼び出しに答える偽物で確認）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
+- **未確認**：Windows / WSL2 での常駐化の手順、`wsl.conf` の守りの設定を入れた実機での動き、メモリ使用量やファンの音の変化、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き
