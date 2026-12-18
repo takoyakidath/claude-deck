@@ -508,6 +508,18 @@ function showTerminal(projectId: string): void {
     }
   }
 
+  // Puts text in the composer without sending, so the person can add arguments and press 送信 themselves.
+  function putInComposer(text: string, hint: string): void {
+    composer.value = text;
+    composer.placeholder = hint || "Claude に送る（日本語OK・複数行OK）";
+    composer.dispatchEvent(new Event("input"));
+    composer.focus();
+    composer.setSelectionRange(text.length, text.length);
+  }
+  composer.addEventListener("input", () => {
+    if (!composer.value) composer.placeholder = "Claude に送る（日本語OK・複数行OK）";
+  });
+
   const directBtn = h(
     "button",
     {
@@ -558,6 +570,7 @@ function showTerminal(projectId: string): void {
     h(
       "div",
       { class: "composer" },
+      h("button", { class: "sub", title: "Skill を選ぶ", onclick: () => project && showSkills(project, putInComposer) }, "Skill"),
       composer,
       h("button", { class: "primary", onclick: () => sendText(true) }, "送信"),
       h("button", { class: "sub", title: "Enter を押さずに貼るだけ", onclick: () => sendText(false) }, "貼る"),
@@ -633,6 +646,56 @@ async function showHistory(p: ProjectView): Promise<void> {
   } catch (e) {
     handleError(e);
   }
+}
+
+interface SkillView {
+  name: string;
+  description: string;
+  argumentHint: string;
+  source: "personal" | "project";
+  kind: "skill" | "command";
+}
+
+async function showSkills(p: ProjectView, put: (text: string, hint: string) => void): Promise<void> {
+  let skills: SkillView[];
+  try {
+    skills = (await api<{ skills: SkillView[] }>(`/api/skills?id=${encodeURIComponent(p.id)}`)).skills;
+  } catch (e) {
+    handleError(e);
+    return;
+  }
+  const pick = (text: string, hint: string) => {
+    s.close();
+    put(text, hint);
+  };
+  const filter = h("input", { type: "search", placeholder: "絞り込み", enterkeyhint: "search" });
+  const rows = skills.map((sk) => {
+    const row = h(
+      "button",
+      { class: "skill", onclick: () => pick(`/${sk.name} `, sk.argumentHint) },
+      h("span", { class: "skill-name" }, `/${sk.name}`, h("span", { class: "skill-src" }, sk.source === "personal" ? "個人" : "このプロジェクト")),
+      sk.description ? h("span", { class: "skill-desc" }, sk.description) : null,
+      sk.argumentHint ? h("span", { class: "skill-hint" }, sk.argumentHint) : null,
+    );
+    return { row, text: `${sk.name} ${sk.description}`.toLowerCase() };
+  });
+  filter.addEventListener("input", () => {
+    const q = filter.value.trim().toLowerCase();
+    for (const r of rows) r.row.classList.toggle("hidden", q !== "" && !r.text.includes(q));
+  });
+  const s = sheet(
+    "Skill",
+    skills.length > 8 ? filter : h("span"),
+    skills.length
+      ? h("div", { class: "skills" }, ...rows.map((r) => r.row))
+      : h("p", { class: "muted" }, "~/.claude/skills と、このプロジェクトの .claude/skills に Skill がありません。"),
+    h("p", { class: "muted small" }, "選ぶと入力欄に入ります。送信は自分で押してください。プラグインの Skill と組み込みのコマンドはここに出ません。ターミナルで / を打つと Claude Code 自身の一覧が出ます。"),
+    h(
+      "div",
+      { class: "actions" },
+      h("button", { onclick: () => pick("/plugin", "") }, "Skill を入れる（/plugin）"),
+    ),
+  );
 }
 
 function confirmKill(p: ProjectView): void {

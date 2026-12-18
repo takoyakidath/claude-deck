@@ -407,3 +407,45 @@ header .spacer {
   line-height: 1.5;
   margin: 8px 0;
 }
+
+/* ---- skills sheet ---- */
+.skills {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+}
+.skill {
+  display: grid;
+  gap: 2px;
+  text-align: left;
+  padding: 10px 12px;
+}
+.skill.hidden {
+  display: none;
+}
+.skill-name {
+  font: 600 14px ui-monospace, "SF Mono", Menlo, monospace;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.skill-src {
+  font: 12px system-ui, sans-serif;
+  color: var(--muted);
+  flex: none;
+}
+.skill-desc {
+  font-size: 13px;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.skill-hint {
+  font: 12px ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--muted);
+}
+.small {
+  font-size: 12px;
+}
