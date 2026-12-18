@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { authPaths, loadSecrets, setPassword } from "./auth.ts";
 import { loadConfig } from "./config.ts";
 import { startServer } from "./server.ts";
+import { findChromium } from "./browser.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)); // dist/
 const HOOK_MARK = "# claude-deck-hook";
@@ -226,6 +227,10 @@ function which(cmd: string, args: string[]): string | null {
   }
 }
 
+function playwrightMcpCommand(port: number): string {
+  return `claude mcp add --transport stdio --scope user playwright -- npx -y @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:${port}`;
+}
+
 function doctor(): number {
   const cfg = loadConfig();
   let ok = true;
@@ -255,6 +260,15 @@ function doctor(): number {
   }
   line(hooks, "hooks", hooks ? "入っています" : "未設定（claude-deck install-hooks）。無くても動きますが状態判定が推測になります");
   line(true, "listen", `${cfg.host}:${cfg.port}`);
+  if (cfg.browserEnabled) {
+    const chrome = cfg.browserCommand === "auto" ? findChromium() : fs.existsSync(cfg.browserCommand) ? cfg.browserCommand : null;
+    line(!!chrome, "browser", chrome ?? "Chromium が見つかりません（npx -y playwright@latest install --with-deps chromium）");
+    console.log(`-- browser: DevTools は 127.0.0.1:${cfg.browserPort}、プロフィールは ${cfg.browserProfileDir}`);
+    console.log("-- Playwright MCP をつなぐ（一度だけ）:");
+    console.log(`--   ${playwrightMcpCommand(cfg.browserPort)}`);
+  } else {
+    console.log("-- browser: オフ（使うときは browserEnabled を true に）");
+  }
   return ok ? 0 : 1;
 }
 

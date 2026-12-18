@@ -449,3 +449,52 @@ header .spacer {
 .small {
   font-size: 12px;
 }
+
+/* ---- browser ---- */
+.page.browser {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
+.page.browser .tabs {
+  flex: 1;
+  min-width: 0;
+}
+.urlbar {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  padding: 6px;
+  background: var(--panel);
+  align-items: center;
+}
+.urlbar input {
+  flex: 1;
+  min-width: 0;
+}
+.screen-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  position: relative;
+  background: #000;
+}
+.screen {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.screen-status {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  text-align: center;
+}
+.screen-status:empty {
+  display: none;
+}

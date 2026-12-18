@@ -266,6 +266,7 @@ function showList(): void {
       "header",
       {},
       h("h1", {}, "claude-deck"),
+      h("button", { class: "icon", title: "ブラウザ", onclick: () => (location.hash = "#/browser") }, "🌐"),
       h("button", { class: "icon", title: "通知", onclick: () => void showPushSheet() }, "🔔"),
       h("button", { class: "icon", title: "ログイン", onclick: () => showAccountSheet() }, "🔑"),
       h("button", { class: "icon", title: "新規", onclick: () => showNewSheet() }, "＋"),
@@ -562,6 +563,7 @@ function showTerminal(projectId: string): void {
       fontBtn(-1, "A−"),
       fontBtn(1, "A+"),
       directBtn,
+      h("button", { class: "icon small", title: "ブラウザ", onclick: () => (location.hash = "#/browser") }, "🌐"),
       h("button", { class: "icon small", title: "履歴", onclick: () => project && showHistory(project) }, "履歴"),
       h("button", { class: "icon small danger", title: "終了", onclick: () => project && confirmKill(project) }, "終了"),
     ),
@@ -897,10 +899,218 @@ function setupServiceWorker(): void {
   });
 }
 
+// ---------- browser ----------
+interface BrowserPage {
+  id: string;
+  title: string;
+  url: string;
+}
+
+async function showBrowser(targetId: string): Promise<void> {
+  let info: { enabled: boolean; running: boolean; error?: string; pages: BrowserPage[] };
+  try {
+    info = await api("/api/browser");
+  } catch (e) {
+    handleError(e);
+    return;
+  }
+  const back = h("button", { class: "icon", onclick: () => history.length > 1 ? history.back() : (location.hash = "#/") }, "←");
+  if (!info.enabled || !info.running) {
+    mount(
+      h(
+        "div",
+        { class: "page" },
+        h("header", {}, back, h("h1", {}, "ブラウザ")),
+        h(
+          "div",
+          { class: "empty" },
+          h("p", {}, info.enabled ? `ブラウザが動いていません。${info.error ?? ""}` : "ブラウザはオフです。"),
+          h("p", { class: "muted" }, "README の「ブラウザ（サイト操作）」の手順で入れてください。"),
+        ),
+      ),
+    );
+    return;
+  }
+  let pages = info.pages;
+  const current = pages.find((p) => p.id === targetId) ?? pages[0];
+  const tabSel = h("select", { class: "tabs" });
+  const fillTabs = () => {
+    tabSel.replaceChildren(...pages.map((p) => h("option", { value: p.id, selected: p.id === current?.id }, p.title || p.url || "（空のタブ）")));
+  };
+  fillTabs();
+  tabSel.addEventListener("change", () => (location.hash = `#/browser/${tabSel.value}`));
+
+  const urlInput = h("input", { type: "url", placeholder: "アドレス", enterkeyhint: "go", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+  const img = h("img", { class: "screen", alt: "", draggable: "false" });
+  const status = h("div", { class: "screen-status muted" }, "つないでいます…");
+  const textInput = h("input", { type: "text", placeholder: "ここに書いて「入力」（日本語OK）", enterkeyhint: "send" });
+  let frameW = 1280;
+  let frameH = 900;
+  let ws: WebSocket | null = null;
+  let closed = false;
+  let retry = 0;
+  let retryTimer: number | undefined;
+
+  const send = (msg: unknown) => {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  };
+
+  function connect(): void {
+    if (closed || !current) return;
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    ws = new WebSocket(`${proto}://${location.host}/ws/browser?target=${encodeURIComponent(current.id)}`);
+    ws.onopen = () => {
+      retry = 0;
+      status.textContent = "";
+    };
+    ws.onmessage = (ev) => {
+      let m: { t: string; data?: string; w?: number; h?: number; url?: string; message?: string };
+      try {
+        m = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      if (m.t === "frame" && m.data) {
+        frameW = m.w || frameW;
+        frameH = m.h || frameH;
+        img.src = `data:image/jpeg;base64,${m.data}`;
+      } else if (m.t === "url" && m.url !== undefined) {
+        if (document.activeElement !== urlInput) urlInput.value = m.url === "about:blank" ? "" : m.url;
+      } else if (m.t === "error" && m.message) {
+        toast(m.message, "error");
+      }
+    };
+    ws.onclose = (ev) => {
+      ws = null;
+      if (closed) return;
+      if (ev.code === 4401) return showLogin();
+      if (ev.code === 4000 || ev.code === 4404) {
+        status.textContent = "このタブは閉じられました。上でタブを選び直してください。";
+        void refreshTabs();
+        return;
+      }
+      status.textContent = "切れました。つなぎ直しています…";
+      retry += 1;
+      retryTimer = window.setTimeout(connect, Math.min(10_000, 500 * 2 ** Math.min(retry, 5)));
+    };
+  }
+
+  async function refreshTabs(): Promise<void> {
+    try {
+      pages = (await api<{ pages: BrowserPage[] }>("/api/browser")).pages;
+      fillTabs();
+    } catch (e) {
+      handleError(e);
+    }
+  }
+
+  // Tap = click; drag = scroll. Coordinates are mapped from the picture to the page's CSS pixels.
+  const toPage = (clientX: number, clientY: number) => {
+    const r = img.getBoundingClientRect();
+    return { x: ((clientX - r.left) / r.width) * frameW, y: ((clientY - r.top) / r.height) * frameH };
+  };
+  let down: { x: number; y: number; lastY: number; lastX: number; moved: boolean } | null = null;
+  img.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    down = { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false };
+    img.setPointerCapture(e.pointerId);
+  });
+  img.addEventListener("pointermove", (e) => {
+    if (!down) return;
+    if (Math.abs(e.clientX - down.x) + Math.abs(e.clientY - down.y) > 10) down.moved = true;
+    if (!down.moved) return;
+    const r = img.getBoundingClientRect();
+    const scale = frameW / r.width;
+    const p = toPage(e.clientX, e.clientY);
+    send({ t: "scroll", x: p.x, y: p.y, dx: (down.lastX - e.clientX) * scale, dy: (down.lastY - e.clientY) * scale });
+    down.lastX = e.clientX;
+    down.lastY = e.clientY;
+  });
+  img.addEventListener("pointerup", (e) => {
+    if (down && !down.moved) send({ t: "click", ...toPage(e.clientX, e.clientY) });
+    down = null;
+  });
+  img.addEventListener("pointercancel", () => (down = null));
+  img.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    send({ t: "scroll", ...toPage(e.clientX, e.clientY), dx: e.deltaX, dy: e.deltaY });
+  });
+
+  const go = () => {
+    if (urlInput.value.trim()) send({ t: "nav", url: urlInput.value });
+    urlInput.blur();
+  };
+  urlInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      go();
+    }
+  });
+  const typeText = () => {
+    if (!textInput.value) return;
+    send({ t: "text", text: textInput.value });
+    textInput.value = "";
+  };
+  textInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      typeText();
+    }
+  });
+  const key = (k: string, label: string) =>
+    h("button", { class: "key", onpointerdown: (e: Event) => (e.preventDefault(), send({ t: "key", key: k })) }, label);
+
+  const newTab = async () => {
+    try {
+      const r = await api<{ page: BrowserPage }>("/api/browser/pages", { method: "POST", body: { url: "" } });
+      location.hash = `#/browser/${r.page.id}`;
+    } catch (e) {
+      handleError(e);
+    }
+  };
+
+  const view = h(
+    "div",
+    { class: "page browser" },
+    h(
+      "header",
+      {},
+      back,
+      tabSel,
+      h("button", { class: "icon small", title: "タブを読み直す", onclick: () => void refreshTabs() }, "⟳"),
+      h("button", { class: "icon small", title: "新しいタブ", onclick: () => void newTab() }, "＋"),
+    ),
+    h(
+      "div",
+      { class: "urlbar" },
+      h("button", { class: "icon small", title: "戻る", onclick: () => send({ t: "back" }) }, "‹"),
+      h("button", { class: "icon small", title: "再読み込み", onclick: () => send({ t: "reload" }) }, "↻"),
+      urlInput,
+      h("button", { class: "sub", onclick: go }, "開く"),
+    ),
+    h("div", { class: "screen-wrap" }, img, status),
+    h(
+      "div",
+      { class: "keybar" },
+      h("div", { class: "keys" }, key("Enter", "⏎"), key("Backspace", "⌫"), key("Tab", "Tab"), key("Escape", "Esc"), key("ArrowUp", "↑"), key("ArrowDown", "↓"), key("ArrowLeft", "←"), key("ArrowRight", "→")),
+    ),
+    h("div", { class: "composer" }, textInput, h("button", { class: "primary", onclick: typeText }, "入力")),
+  );
+  if (!current) status.textContent = "タブがありません。＋で開いてください。";
+  mount(view, () => {
+    closed = true;
+    clearTimeout(retryTimer);
+    ws?.close();
+  });
+  connect();
+}
+
 // ---------- router ----------
 function route(): void {
   const m = location.hash.match(/^#\/p\/(.+)$/);
+  const b = location.hash.match(/^#\/browser(?:\/([A-Za-z0-9]+))?$/);
   if (m) showTerminal(decodeURIComponent(m[1]));
+  else if (b) void showBrowser(b[1] ?? "");
   else showList();
 }
 
