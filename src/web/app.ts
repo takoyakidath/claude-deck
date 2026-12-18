@@ -118,7 +118,9 @@ async function refreshProjects(): Promise<void> {
 function startPolling(): void {
   stopPolling();
   const tick = () => {
-    if (document.visibilityState === "visible") refreshProjects().catch(handleError);
+    if (document.visibilityState !== "visible") return;
+    refreshProjects().catch(handleError);
+    if (Date.now() - usageFetchedAt > 60_000) void refreshUsage();
   };
   tick();
   pollTimer = window.setInterval(tick, 3000);
@@ -128,8 +130,47 @@ function stopPolling(): void {
   pollTimer = undefined;
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && pollTimer) refreshProjects().catch(handleError);
+  if (document.visibilityState === "visible" && pollTimer) {
+    refreshProjects().catch(handleError);
+    void refreshUsage();
+  }
 });
+
+// ---------- the 5-hour window, shown small on the list and terminal screens ----------
+interface UsageSummary {
+  now: number;
+  block: { start: number; end: number; total: number; messages: number } | null;
+}
+let usageSummary: UsageSummary | null = null;
+/** Server clock minus this device's clock, so the countdown matches the server's window. */
+let usageSkew = 0;
+let usageFetchedAt = 0;
+
+async function refreshUsage(): Promise<void> {
+  usageFetchedAt = Date.now();
+  try {
+    usageSummary = await api<UsageSummary>("/api/usage/summary");
+    usageSkew = usageSummary.now - Date.now();
+  } catch {
+    return; // a missing usage line is not worth an error toast
+  }
+  for (const l of listeners) l();
+}
+
+/** The window in progress with its time left, or null when there is none (or it just ended). */
+function activeBlock(): (NonNullable<UsageSummary["block"]> & { left: number; ratio: number }) | null {
+  const b = usageSummary?.block;
+  if (!b) return null;
+  const now = Date.now() + usageSkew;
+  if (now >= b.end) return null;
+  return { ...b, left: b.end - now, ratio: Math.min(1, Math.max(0, (now - b.start) / (b.end - b.start))) };
+}
+
+/** 2h13m → "2:13". */
+function clock(ms: number): string {
+  const m = Math.max(0, Math.ceil(ms / 60000));
+  return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
+}
 
 // ---------- views ----------
 let teardown: (() => void) | null = null;
@@ -222,8 +263,29 @@ function showList(): void {
     ["open", "起動中"],
   ];
   const chips = h("div", { class: "chips" });
+  const usageFill = h("span", { class: "usage-time-fill" });
+  const usageText = h("span", { class: "usage-strip-text" });
+  const usageStrip = h(
+    "button",
+    { class: "usage-strip", title: "使用量を開く", onclick: () => void showUsage() },
+    usageText,
+    h("span", { class: "usage-time" }, usageFill),
+  );
+
+  function renderUsage(): void {
+    const b = activeBlock();
+    usageStrip.classList.toggle("idle", !b);
+    usageFill.style.width = `${(b?.ratio ?? 0) * 100}%`;
+    usageText.replaceChildren(
+      h("span", { class: "muted" }, "5時間枠"),
+      b ? h("span", { class: "strong" }, `あと ${duration(b.left)}`) : h("span", { class: "muted" }, "使っていません"),
+      ...(b ? [h("span", { class: "muted" }, `${compact(b.total)} · ${b.messages.toLocaleString()}回`)] : []),
+      h("span", { class: "muted usage-strip-more" }, "›"),
+    );
+  }
 
   function render(): void {
+    renderUsage();
     chips.replaceChildren(
       ...filters.map(([k, label]) => {
         const count = k === "waiting" ? projects.filter((p) => isWaiting(p.state)).length : 0;
@@ -276,6 +338,7 @@ function showList(): void {
       h("button", { class: "icon", title: "ログイン", onclick: () => showAccountSheet() }, "🔑"),
       h("button", { class: "icon", title: "新規", onclick: () => showNewSheet() }, "＋"),
     ),
+    usageStrip,
     h("div", { class: "toolbar" }, search, sortSel),
     chips,
     list,
@@ -462,7 +525,15 @@ function showTerminal(projectId: string): void {
     checkChoicesSoon();
     const waitingElsewhere = projects.filter((p) => p.id !== projectId && isWaiting(p.state)).length;
     back.textContent = waitingElsewhere ? `← ${waitingElsewhere}` : "←";
+    const b = activeBlock();
+    usageChip.classList.toggle("hidden", !b);
+    if (b) {
+      usageChip.textContent = `⏱${clock(b.left)}`;
+      usageChip.title = `5時間枠 あと ${duration(b.left)} · ${compact(b.total)} トークン · ${b.messages}回`;
+    }
   }
+
+  const usageChip = h("button", { class: "icon small usage-chip hidden", onclick: () => void showUsage() }, "");
 
   const back = h("button", { class: "icon", onclick: () => (location.hash = "#/") }, "←");
   const keyButtons = (keys: typeof KEYS) =>
@@ -617,6 +688,7 @@ function showTerminal(projectId: string): void {
       title,
       stateEl,
       h("span", { class: "spacer" }),
+      usageChip,
       fontBtn(-1, "A−"),
       fontBtn(1, "A+"),
       directBtn,
@@ -862,6 +934,7 @@ async function showUsage(): Promise<void> {
     let r: UsageReport;
     try {
       r = await api<UsageReport>("/api/usage");
+      void refreshUsage();
     } catch (e) {
       s.close();
       handleError(e);

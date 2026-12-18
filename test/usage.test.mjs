@@ -133,3 +133,13 @@ test("counts each API message once and splits by window, project and model", asy
 test("needs a login", async () => {
   assert.equal((await get("/api/usage", false)).status, 401);
 });
+
+test("the summary gives just the 5-hour window", async () => {
+  const res = await get("/api/usage/summary");
+  assert.equal(res.status, 200);
+  const s = await res.json();
+  assert.equal(s.block.messages, 3);
+  assert.equal(s.block.total, 2 * (10 + 100 + 1000 + 5000) + 2, "messages 1 and 2, plus the subagent one");
+  assert.equal(s.block.end - s.block.start, 5 * 60 * MIN);
+  assert.equal((await get("/api/usage/summary", false)).status, 401);
+});

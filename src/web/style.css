@@ -682,3 +682,48 @@ header .spacer {
   border-radius: 2px;
   background: var(--accent);
 }
+
+/* ---- 5-hour window line (list) and countdown (terminal) ---- */
+.usage-strip {
+  display: grid;
+  gap: 5px;
+  width: calc(100% - 24px);
+  margin: 10px 12px 0;
+  padding: 8px 12px 9px;
+  text-align: left;
+  background: var(--panel);
+  border-radius: 10px;
+}
+.usage-strip-text {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.usage-strip-text .strong {
+  font-weight: 600;
+}
+.usage-strip-more {
+  margin-left: auto;
+}
+.usage-strip .usage-time {
+  height: 4px;
+}
+.usage-strip.idle .usage-time {
+  display: none;
+}
+.usage-chip {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.usage-chip.hidden {
+  display: none;
+}
+/* The terminal header is already full on phones: show the countdown only where it fits. */
+@media (max-width: 520px) {
+  .usage-chip {
+    display: none;
+  }
+}
