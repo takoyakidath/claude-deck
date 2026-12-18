@@ -111,7 +111,7 @@ tailnet の中のだれでもログイン画面までは来られます。自分
 - タグを付けた端末や、ほかの tailnet から共有された端末からのリクエストにはヘッダーが付かないので入れません
 - hooks の受け口（`/api/hook`）はトークンで守っているので、この制限の対象外です
 - 同じ PC の中で動くプログラムはヘッダーを偽造できます。これはほかの端末・ほかの人を締め出すためのもので、PC の中の防御ではありません
-- **未確認**：実際の tailscale serve がこのヘッダーを付けること、付ける名前の形は手元で確かめていません。オンにして 403 になったら、サーバーのログに「refused: Tailscale login not in allowedTailscaleUsers」と出ます。いったん `[]` に戻せば元どおりです
+- **未確認**：本物の Chromium と Playwright MCP での動き（この確認環境ではブラウザを入れられませんでした）、Ubuntu 24.04 での sandbox、iPhone でのブラウザ画面の操作感、実際の tailscale serve がこのヘッダーを付けること、付ける名前の形は手元で確かめていません。オンにして 403 になったら、サーバーのログに「refused: Tailscale login not in allowedTailscaleUsers」と出ます。いったん `[]` に戻せば元どおりです
 
 さらに固くするなら、Tailscale の管理画面のアクセス制御（ACL）で、この PC の 443 番ポートに自分の端末だけが届くようにしてください。これは claude-deck の外の設定です。
 
@@ -223,6 +223,54 @@ C: /mnt/c drvfs ro,metadata 0 0
 - **入れる**：一覧の下の「Skill を入れる（/plugin）」で入力欄に `/plugin` が入ります。送信すると Claude Code 自身のプラグイン画面が開くので、そこでマーケットプレイスから入れてください。自分で作る Skill は `~/.claude/skills/<名前>/SKILL.md` を置くだけで、一覧を開き直すと出ます
 - claude-deck は SKILL.md を読むだけで、書き換えたりダウンロードしたりはしません。Skill は Claude Code に渡す手順書なので、入れるのは中身を確かめたものだけにしてください
 
+## ブラウザ（サイト操作）
+
+Claude Code にサイトを操作させて、その画面をスマホで見たり、スマホから触ったりできます。
+
+- サイトを開く・押す・書くのは Claude Code 自身です（Playwright MCP というブラウザ操作の道具を使います）
+- claude-deck がするのは 3 つだけです：専用の Chromium を1つ起動しておく、その画面をスマホに映す、スマホのタップや入力をそのブラウザに渡す
+- 普段の Chrome を使う「Claude in Chrome」（`claude --chrome`）は、公式に WSL では使えないので使いません
+
+### 入れ方（WSL の中で一度だけ）
+
+1. Chromium を入れる（足りないライブラリのために sudo のパスワードを聞かれます）
+   ```bash
+   npx -y playwright@latest install --with-deps chromium
+   ```
+2. `~/.config/claude-deck/config.json` に `"browserEnabled": true` を足して、claude-deck を起動し直す。`claude-deck doctor` で `OK  browser:` と出れば見つかっています
+3. Claude Code に Playwright MCP をつなぐ（claude-deck のブラウザを使うように）
+   ```bash
+   claude mcp add --transport stdio --scope user playwright -- npx -y @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:9333
+   claude mcp list   # playwright が ✔ Connected になっていれば OK
+   ```
+   開いていたセッションは、一度「終了」して「続きから」で開き直すと使えるようになります
+4. Claude に「example.com を開いて見出しを教えて」などと頼み、🌐 で画面を見ます
+
+### スマホでの使い方
+
+一覧の 🌐（ターミナルの画面では上の 🌐）で開きます。
+
+- **画面をタップ**：その場所をクリック。**指でなぞる**：スクロール
+- **下の欄に書いて「入力」**：いまカーソルのある欄に文字を入れます（日本語OK）。⏎ ⌫ Tab Esc ↑↓←→ のキーもあります
+- **上の欄**：タブの切り替え、⟳ でタブ一覧を読み直し、＋ で新しいタブ。‹ 戻る、↻ 再読み込み、アドレス欄に書いて「開く」
+- ログインや「人間ですか」の確認は、ここから自分で済ませてください。済んだら Claude に続きを頼みます
+
+### 安全のために知っておくこと
+
+- **専用のブラウザにする**：プロフィール（ログイン状態）は `~/.local/share/claude-deck/browser-profile`（権限 700）で、普段の Chrome とは別です。ログインは必要なサイトだけにして、メインの Google アカウントや、カードを保存したアカウントは入れないでください。フォルダを消すと全部ログアウトします
+- **読んだページに仕込まれた指示に注意**：Claude はページの文章を読みます。そこに「これをして」と書かれていると、ログインしたまま動いてしまうおそれがあります。Claude Code が許可を聞く画面はオフにしないでください（`--dangerously-skip-permissions` とは組み合わせない）
+- **DevTools のポート（127.0.0.1:9333）には鍵がありません**。この PC の上で動くプログラムなら、Windows 側を含めてこのブラウザを操作できます。外（Tailscale やインターネット）には出していません。スマホから届くのは、claude-deck にログインした WebSocket だけです
+- claude-deck に入れる人は、このブラウザも操作できます（いまでも WSL のシェルを丸ごと触れるので、危なさの種類は同じです）
+- スマホのアドレス欄と＋で開けるのは `http` と `https` だけです
+- Ubuntu 24.04 などで「No usable sandbox」と出て起動しないときは、`"browserArgs": ["--no-sandbox"]` で動きます。Playwright も既定ではこの形で起動していますが、悪いページから PC を守る壁が1枚減ります
+- 画面を PC でも見たいときは `"browserHeadless": false`（WSLg があれば Windows のデスクトップに窓が出ます）
+
+### できないこと
+
+- 2本指での拡大（画面は JPEG で送るので、小さい字はにじみます）
+- スマホからのファイルのアップロード・ダウンロード、ページの文字のコピー
+- 同時に見られるのは1タブ
+
 ## プッシュ通知
 
 Claude が返事を終えたとき（入力待ち）と、承認を求めたとき（承認待ち）に、登録した端末へ通知します。
@@ -260,6 +308,12 @@ Claude が返事を終えたとき（入力待ち）と、承認を求めたと�
 | `pushSubject` | `CLAUDE_DECK_PUSH_SUBJECT` | `mailto:claude-deck@example.com` | 配信サーバーに伝える連絡先（`mailto:` か `https://`） |
 | `pushIncludeMessage` | `CLAUDE_DECK_PUSH_INCLUDE_MESSAGE` | `true` | 通知に Claude の返事の1行目を入れる |
 | `pushCooldownSeconds` | | `20` | 同じプロジェクトから続けて通知しない秒数 |
+| `browserEnabled` | `CLAUDE_DECK_BROWSER` | `false` | 専用の Chromium を起動する（上の「ブラウザ」） |
+| `browserPort` | `CLAUDE_DECK_BROWSER_PORT` | `9333` | Chromium の DevTools のポート（127.0.0.1 だけ）。変えたら `claude mcp add` の `--cdp-endpoint` も合わせる |
+| `browserCommand` | `CLAUDE_DECK_BROWSER_COMMAND` | `auto` | `auto` は Playwright が入れた Chromium、無ければ PATH の chromium / google-chrome |
+| `browserProfileDir` | `CLAUDE_DECK_BROWSER_PROFILE_DIR` | `~/.local/share/claude-deck/browser-profile` | ログイン状態の置き場所 |
+| `browserHeadless` | `CLAUDE_DECK_BROWSER_HEADLESS` | `true` | 窓を出さない |
+| `browserArgs` | `CLAUDE_DECK_BROWSER_ARGS`（空白区切り） | `[]` | Chromium に足す引数 |
 | | `CLAUDE_DECK_DATA_DIR` | `~/.config/claude-deck` | 設定と秘密ファイルの場所 |
 | | `CLAUDE_DECK_PASSWORD_HASH` | | パスワードハッシュ（auth.json より優先） |
 
@@ -294,5 +348,5 @@ npm test     # build してから、本物の tmux と偽の claude で結合テ
 
 ## 確認できていること / できていないこと
 
-- 確認済み（Linux コンテナ、tmux、Node 22）：だれも見ていないときに tmux を見る間隔を延ばし、次に開いたときに最新の状態を取り直すこと、`doctor` の「Windows 側への届き方」の表示（WSL の /proc をまねたファイルで確認）、ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
+- 確認済み（Linux コンテナ、tmux、Node 22）：だれも見ていないときに tmux を見る間隔を延ばし、次に開いたときに最新の状態を取り直すこと、`doctor` の「Windows 側への届き方」の表示（WSL の /proc をまねたファイルで確認）、ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、ブラウザの起動・止まったときの再起動・タブ一覧・画面の中継とタップ/スクロール/文字/キーの受け渡し・http/https 以外を開かないこと（本物の Chromium の代わりに、同じ DevTools の呼び出しに答える偽物で確認）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
 - **未確認**：Windows / WSL2 での常駐化の手順、`wsl.conf` の守りの設定を入れた実機での動き、メモリ使用量やファンの音の変化、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き

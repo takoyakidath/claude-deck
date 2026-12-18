@@ -44,6 +44,18 @@ export interface Config {
   pushIncludeMessage: boolean;
   /** Web Push: seconds before the same session may notify again. */
   pushCooldownSeconds: number;
+  /** Start a Chromium that Claude Code (Playwright MCP) and the phone share. Off by default. */
+  browserEnabled: boolean;
+  /** DevTools port of that Chromium, on 127.0.0.1 only. */
+  browserPort: number;
+  /** Chromium to run; "auto" looks for Playwright's download, then chromium/google-chrome on PATH. */
+  browserCommand: string;
+  /** Profile directory (cookies and sign-ins) of that Chromium. Kept at mode 700. */
+  browserProfileDir: string;
+  /** Run without a window. Set false on WSLg to also see it on the Windows desktop. */
+  browserHeadless: boolean;
+  /** Extra Chromium flags. */
+  browserArgs: string[];
 }
 
 export function expandHome(p: string): string {
@@ -55,6 +67,12 @@ export function expandHome(p: string): string {
 export function defaultDataDir(): string {
   const xdg = process.env.XDG_CONFIG_HOME;
   return path.join(xdg && xdg.length > 0 ? xdg : path.join(os.homedir(), ".config"), "claude-deck");
+}
+
+/** Where the shared browser keeps its cookies and sign-ins. */
+export function defaultBrowserProfileDir(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_DATA_HOME;
+  return path.join(xdg && xdg.length > 0 ? xdg : path.join(os.homedir(), ".local", "share"), "claude-deck", "browser-profile");
 }
 
 function envBool(v: string | undefined): boolean | undefined {
@@ -93,6 +111,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     pushSubject: "mailto:claude-deck@example.com",
     pushIncludeMessage: true,
     pushCooldownSeconds: 20,
+    browserEnabled: false,
+    browserPort: 9333,
+    browserCommand: "auto",
+    browserProfileDir: defaultBrowserProfileDir(env),
+    browserHeadless: true,
+    browserArgs: [],
     ...file,
   };
   cfg.dataDir = dataDir;
@@ -125,6 +149,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!/^(mailto:|https:\/\/)/.test(cfg.pushSubject)) {
     throw new Error(`pushSubject must start with mailto: or https:// (got ${cfg.pushSubject})`);
   }
+  const browser = envBool(env.CLAUDE_DECK_BROWSER);
+  if (browser !== undefined) cfg.browserEnabled = browser;
+  if (env.CLAUDE_DECK_BROWSER_PORT) cfg.browserPort = Number(env.CLAUDE_DECK_BROWSER_PORT);
+  if (env.CLAUDE_DECK_BROWSER_COMMAND) cfg.browserCommand = env.CLAUDE_DECK_BROWSER_COMMAND;
+  if (env.CLAUDE_DECK_BROWSER_PROFILE_DIR) cfg.browserProfileDir = env.CLAUDE_DECK_BROWSER_PROFILE_DIR;
+  const headless = envBool(env.CLAUDE_DECK_BROWSER_HEADLESS);
+  if (headless !== undefined) cfg.browserHeadless = headless;
+  if (env.CLAUDE_DECK_BROWSER_ARGS !== undefined) cfg.browserArgs = env.CLAUDE_DECK_BROWSER_ARGS.split(/\s+/).filter(Boolean);
+  if (!Array.isArray(cfg.browserArgs) || !cfg.browserArgs.every((a) => typeof a === "string")) throw new Error("browserArgs must be an array of strings");
+  if (!Number.isInteger(cfg.browserPort) || cfg.browserPort < 1024 || cfg.browserPort > 65535 || cfg.browserPort === cfg.port) {
+    throw new Error(`invalid browserPort: ${cfg.browserPort}`);
+  }
+  cfg.browserProfileDir = path.resolve(expandHome(cfg.browserProfileDir));
   cfg.ghqRoot = path.resolve(expandHome(cfg.ghqRoot));
   if (!Number.isInteger(cfg.port) || cfg.port < 0 || cfg.port > 65535) {
     throw new Error(`invalid port: ${cfg.port}`);

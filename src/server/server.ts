@@ -28,6 +28,7 @@ import {
 } from "./projects.ts";
 import { PushService, type PushPayload } from "./push.ts";
 import { listSkills } from "./skills.ts";
+import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { StateStore, needsAttention, type HookEvent } from "./state.ts";
 import { Tmux, sessionNameFor } from "./tmux.ts";
 
@@ -70,6 +71,13 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   /** Terminal sockets per session, with whether that page is on screen. */
   const viewers = new Map<string, Map<WebSocket, boolean>>();
   const lastPush = new Map<string, number>();
+  const browser = cfg.browserEnabled
+    ? new BrowserService(
+        { port: cfg.browserPort, command: cfg.browserCommand, profileDir: cfg.browserProfileDir, headless: cfg.browserHeadless, extraArgs: cfg.browserArgs },
+        log,
+      )
+    : null;
+  if (browser) await browser.start();
 
   function someoneWatching(session: string): boolean {
     for (const visible of viewers.get(session)?.values() ?? []) if (visible) return true;
@@ -430,6 +438,22 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       return send(res, 200, { project: projectView(proj), hasHistory: hasClaudeHistory(proj.path) });
     }
 
+    if (p === "/api/browser" && method === "GET") {
+      if (!browser) return send(res, 200, { enabled: false, running: false, pages: [] });
+      try {
+        return send(res, 200, { enabled: true, running: true, pages: await browser.pages() });
+      } catch {
+        return send(res, 200, { enabled: true, running: false, error: browser.lastError || "ブラウザが起動していません", pages: [] });
+      }
+    }
+    if (p === "/api/browser/pages" && method === "POST") {
+      if (!browser) return send(res, 409, { error: "ブラウザがオフです（browserEnabled）" });
+      const body = await readJson(req);
+      const url = body.url === undefined || body.url === "" ? "about:blank" : safeUrl(String(body.url));
+      if (!url) return send(res, 400, { error: "http か https のアドレスだけ開けます" });
+      return send(res, 200, { page: await browser.newPage(url) });
+    }
+
     if (p === "/api/skills" && method === "GET") {
       const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
       if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
@@ -498,13 +522,31 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   server.on("upgrade", (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
     const url = new URL(req.url ?? "/", "http://x");
-    if (url.pathname !== "/ws/term" || !tailscaleUserOk(req) || !isAuthed(req) || !originOk(req)) {
+    const known = url.pathname === "/ws/term" || (url.pathname === "/ws/browser" && browser !== null);
+    if (!known || !tailscaleUserOk(req) || !isAuthed(req) || !originOk(req)) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => void attach(ws, url));
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (url.pathname === "/ws/browser") void attachBrowser(ws, url);
+      else void attach(ws, url);
+    });
   });
+
+  async function attachBrowser(ws: WebSocket, url: URL): Promise<void> {
+    if (!browser) return ws.close(4404, "browser off");
+    let pages;
+    try {
+      pages = await browser.pages();
+    } catch {
+      return ws.close(4503, "browser not running");
+    }
+    const want = url.searchParams.get("target") ?? "";
+    const page = pages.find((pg) => pg.id === want) ?? pages[0];
+    if (!page) return ws.close(4404, "no tab");
+    relayTab(browser.connect(page.id), ws, log);
+  }
 
   async function attach(ws: WebSocket, url: URL): Promise<void> {
     const name = sessionFromParam(url.searchParams.get("session") ?? "");
@@ -572,6 +614,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       stopped = true;
       clearTimeout(pollTimer);
       for (const c of wss.clients) c.terminate();
+      await browser?.stop();
       await new Promise<void>((r) => server.close(() => r()));
     },
   };
