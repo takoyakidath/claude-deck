@@ -284,6 +284,64 @@ header .spacer {
   border-color: var(--accent);
   color: #fff;
 }
+.choices-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  max-height: 45dvh;
+  overflow-y: auto;
+  background: var(--panel);
+  border-top: 2px solid var(--perm);
+}
+.choices-panel.hidden {
+  display: none;
+}
+.choices-q {
+  color: var(--muted);
+  font-size: 13px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.choice-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 8px 12px;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  touch-action: manipulation;
+}
+.choice-btn:active {
+  background: var(--line);
+}
+.choice-btn.first {
+  border-color: var(--ok);
+}
+.choice-key {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-weight: 600;
+  background: var(--line);
+}
+.choice-btn.first .choice-key {
+  background: var(--ok);
+  color: #10131a;
+}
+.choice-label {
+  overflow-wrap: anywhere;
+}
 .keybar.asking .key.choice {
   border-color: var(--perm);
   color: var(--perm);

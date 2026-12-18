@@ -3,6 +3,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
 import "./style.css";
+import { findChoiceMenu, type ChoiceMenu } from "./choices.ts";
 
 type State = "working" | "waiting_permission" | "waiting_input" | "shell" | "none";
 
@@ -238,10 +239,13 @@ function showList(): void {
     if (prefs.filter === "waiting") items = items.filter((p) => isWaiting(p.state));
     if (prefs.filter === "working") items = items.filter((p) => p.state === "working");
     if (prefs.filter === "open") items = items.filter((p) => p.state !== "none");
+    // Projects waiting on the person come first (approval before input), whatever the sort order.
+    const rank = (p: ProjectView) => (p.state === "waiting_permission" ? 0 : p.state === "waiting_input" ? 1 : 2);
     items.sort((a, b) =>
-      prefs.sort === "name"
+      rank(a) - rank(b) ||
+      (prefs.sort === "name"
         ? a.repo.localeCompare(b.repo)
-        : Math.max(b.lastOpened, b.modifiedAt) - Math.max(a.lastOpened, a.modifiedAt),
+        : Math.max(b.lastOpened, b.modifiedAt) - Math.max(a.lastOpened, a.modifiedAt)),
     );
     list.replaceChildren(
       ...(items.length === 0
@@ -430,7 +434,7 @@ function showTerminal(projectId: string): void {
       sendResize();
       sendVisibility();
     };
-    sock.onmessage = (e) => term.write(typeof e.data === "string" ? e.data : "");
+    sock.onmessage = (e) => term.write(typeof e.data === "string" ? e.data : "", checkChoicesSoon);
     sock.onclose = (e) => {
       if (ws !== sock || closed) return;
       if (e.code === 4401) {
@@ -454,6 +458,7 @@ function showTerminal(projectId: string): void {
     stateEl.className = `badge s-${project.state}`;
     stateEl.textContent = STATE_LABEL[project.state] + (project.stateSource === "poll" ? "（推測）" : "");
     keybar.classList.toggle("asking", project.state === "waiting_permission");
+    checkChoicesSoon();
     const waitingElsewhere = projects.filter((p) => p.id !== projectId && isWaiting(p.state)).length;
     back.textContent = waitingElsewhere ? `← ${waitingElsewhere}` : "←";
   }
@@ -481,6 +486,57 @@ function showTerminal(projectId: string): void {
     h("div", { class: "keys" }, ...keyButtons(KEYS), h("button", { class: "key more", onpointerdown: (e: Event) => (e.preventDefault(), row2.classList.toggle("hidden"), fitSoon()) }, "…")),
     row2,
   );
+
+  // Big buttons for the approval or choice menu Claude Code shows at the bottom of the screen.
+  const choicesEl = h("div", { class: "choices-panel hidden" });
+  let shownMenu = "";
+  let choicesTimer: number | undefined;
+  let tappedAt = 0;
+  function checkChoicesSoon(): void {
+    clearTimeout(choicesTimer);
+    choicesTimer = window.setTimeout(checkChoices, 120);
+  }
+  function screenLines(): string[] {
+    const buf = term.buffer.active;
+    const out: string[] = [];
+    for (let y = buf.baseY; y < buf.baseY + term.rows; y++) out.push(buf.getLine(y)?.translateToString(true) ?? "");
+    return out;
+  }
+  function checkChoices(): void {
+    // While Claude is working, a menu still on screen is an old one.
+    const menu: ChoiceMenu | null = project && project.state !== "working" ? findChoiceMenu(screenLines()) : null;
+    const sig = menu ? JSON.stringify(menu) : "";
+    if (sig === shownMenu) return;
+    shownMenu = sig;
+    if (!menu) {
+      choicesEl.classList.add("hidden");
+      choicesEl.replaceChildren();
+      fitSoon();
+      return;
+    }
+    choicesEl.replaceChildren(
+      ...(menu.question ? [h("div", { class: "choices-q" }, menu.question)] : []),
+      ...menu.choices.map((c, i) =>
+        h(
+          "button",
+          {
+            class: `choice-btn${i === 0 ? " first" : ""}`,
+            onpointerdown: (e: Event) => {
+              e.preventDefault();
+              // Ignore a second tap before the screen has had time to change.
+              if (Date.now() - tappedAt < 800) return;
+              tappedAt = Date.now();
+              sendInput(c.key);
+            },
+          },
+          h("span", { class: "choice-key" }, c.key),
+          h("span", { class: "choice-label" }, c.label),
+        ),
+      ),
+    );
+    choicesEl.classList.remove("hidden");
+    fitSoon();
+  }
 
   const composer = h("textarea", { rows: "1", placeholder: "Claude に送る（日本語OK・複数行OK）", enterkeyhint: "send" });
   composer.addEventListener("input", () => {
@@ -568,6 +624,7 @@ function showTerminal(projectId: string): void {
       h("button", { class: "icon small danger", title: "終了", onclick: () => project && confirmKill(project) }, "終了"),
     ),
     termEl,
+    choicesEl,
     keybar,
     h(
       "div",
