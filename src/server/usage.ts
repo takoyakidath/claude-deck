@@ -198,6 +198,26 @@ function grouped(entries: Entry[], keyOf: (e: Entry) => string): UsageRow[] {
   return [...m].map(([label, t]) => ({ label, ...t })).sort((a, b) => totalOf(b) - totalOf(a));
 }
 
+export interface UsageSummary {
+  now: number;
+  block: { start: number; end: number; total: number; messages: number } | null;
+}
+
+/** Just the 5-hour window, for the small line on the list and terminal screens. */
+export function usageSummary(now = Date.now(), configDir = claudeConfigDir()): UsageSummary {
+  const { entries } = loadEntries(configDir, now);
+  const b = currentBlock(entries, now);
+  if (!b) return { now, block: null };
+  let total = 0;
+  let messages = 0;
+  for (const e of entries)
+    if (e.at >= b.start) {
+      total += totalOf(e);
+      messages++;
+    }
+  return { now, block: { ...b, total, messages } };
+}
+
 export function usageReport(ghqRoot: string, now = Date.now(), configDir = claudeConfigDir()): UsageReport {
   const { entries, files } = loadEntries(configDir, now);
   const sum = (from: number) => {

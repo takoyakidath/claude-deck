@@ -28,7 +28,7 @@ import {
 } from "./projects.ts";
 import { PushService, type PushPayload } from "./push.ts";
 import { listSkills } from "./skills.ts";
-import { usageReport } from "./usage.ts";
+import { usageReport, usageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { StateStore, needsAttention, type HookEvent } from "./state.ts";
 import { Tmux, sessionNameFor } from "./tmux.ts";
@@ -461,6 +461,9 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       return send(res, 200, { skills: listSkills(proj.path) });
     }
 
+    if (p === "/api/usage/summary" && method === "GET") {
+      return send(res, 200, usageSummary());
+    }
     if (p === "/api/usage" && method === "GET") {
       return send(res, 200, usageReport(cfg.ghqRoot));
     }
