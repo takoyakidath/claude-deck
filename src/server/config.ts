@@ -34,6 +34,10 @@ export interface Config {
   sessionTtlSeconds: number;
   /** State poll interval in milliseconds. */
   pollIntervalMs: number;
+  /** With no browser request for this many seconds and no terminal open, poll at idlePollIntervalMs. */
+  idlePollAfterSeconds: number;
+  /** Poll interval in milliseconds while nobody is looking. Hooks still update state at once. */
+  idlePollIntervalMs: number;
   /** Web Push: contact sent to the push services in the VAPID token (mailto: or https:). */
   pushSubject: string;
   /** Web Push: include the first line of Claude's last reply in the notification. */
@@ -84,6 +88,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedTailscaleUsers: [],
     sessionTtlSeconds: 7 * 24 * 3600,
     pollIntervalMs: 2000,
+    idlePollAfterSeconds: 120,
+    idlePollIntervalMs: 30_000,
     pushSubject: "mailto:claude-deck@example.com",
     pushIncludeMessage: true,
     pushCooldownSeconds: 20,
@@ -109,6 +115,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (env.CLAUDE_DECK_SESSION_TTL_SECONDS) cfg.sessionTtlSeconds = Number(env.CLAUDE_DECK_SESSION_TTL_SECONDS);
   if (!Number.isInteger(cfg.sessionTtlSeconds) || cfg.sessionTtlSeconds < 60) {
     throw new Error(`invalid sessionTtlSeconds: ${cfg.sessionTtlSeconds}`);
+  }
+  for (const k of ["pollIntervalMs", "idlePollAfterSeconds", "idlePollIntervalMs"] as const) {
+    if (!Number.isFinite(cfg[k]) || cfg[k] < 1) throw new Error(`invalid ${k}: ${cfg[k]}`);
   }
   if (env.CLAUDE_DECK_PUSH_SUBJECT) cfg.pushSubject = env.CLAUDE_DECK_PUSH_SUBJECT;
   const inc = envBool(env.CLAUDE_DECK_PUSH_INCLUDE_MESSAGE);

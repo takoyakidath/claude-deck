@@ -109,8 +109,30 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       polling = false;
     }
   }
+  /**
+   * Nobody looking (no request for idlePollAfterSeconds and no terminal open): look at tmux far less
+   * often. Hooks still report state at once, so push notifications are not delayed.
+   */
+  let lastActivity = Date.now();
+  function isIdle(now = Date.now()): boolean {
+    return wss.clients.size === 0 && now - lastActivity > cfg.idlePollAfterSeconds * 1000;
+  }
+  let pollTimer: NodeJS.Timeout | undefined;
+  let stopped = false;
+  let wasQuiet = false;
+  function schedulePoll(): void {
+    // Only one timer at a time, even if a wake-up and a running poll both reschedule.
+    clearTimeout(pollTimer);
+    if (stopped) return;
+    const quiet = isIdle();
+    if (quiet !== wasQuiet) {
+      log(quiet ? `idle: checking tmux every ${Math.round(cfg.idlePollIntervalMs / 1000)}s` : "active: checking tmux normally");
+      wasQuiet = quiet;
+    }
+    const wait = quiet ? Math.max(cfg.pollIntervalMs, cfg.idlePollIntervalMs) : cfg.pollIntervalMs;
+    pollTimer = setTimeout(() => void poll().finally(schedulePoll), wait);
+  }
   await poll();
-  const pollTimer = setInterval(poll, cfg.pollIntervalMs);
 
   // ---- helpers ----
   function isAuthed(req: http.IncomingMessage): boolean {
@@ -275,6 +297,17 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     if (!isHook && !tailscaleUserOk(req)) {
       log("refused: Tailscale login not in allowedTailscaleUsers");
       return send(res, 403, "forbidden");
+    }
+
+    if (!isHook) {
+      // Someone is looking again: bring the state up to date before answering.
+      const wasIdle = isIdle();
+      lastActivity = Date.now();
+      if (wasIdle) {
+        clearTimeout(pollTimer);
+        await poll();
+        schedulePoll();
+      }
     }
 
     if (!p.startsWith("/api/")) {
@@ -530,12 +563,14 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   const hookHost = cfg.host === "0.0.0.0" ? "127.0.0.1" : cfg.host === "::" ? "::1" : cfg.host;
   baseUrl = `http://${hookHost.includes(":") ? `[${hookHost}]` : hookHost}:${actualPort}`;
   log(`listening on http://${cfg.host}:${actualPort}`);
+  schedulePoll();
 
   return {
     server,
     url: `http://${cfg.host}:${actualPort}`,
     async close() {
-      clearInterval(pollTimer);
+      stopped = true;
+      clearTimeout(pollTimer);
       for (const c of wss.clients) c.terminate();
       await new Promise<void>((r) => server.close(() => r()));
     },

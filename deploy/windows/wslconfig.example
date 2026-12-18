@@ -4,3 +4,10 @@
 vmIdleTimeout=-1
 # Windows 11 22H2 以降: Windows と WSL で localhost を共有する（tailscale serve から WSL のサーバーに届くようにする）
 networkingMode=mirrored
+# WSL が使うメモリの上限（既定は Windows のメモリの半分）。夜も動かし続けるなら上限を決めておくと安心。
+# 小さすぎると Claude Code が落ちる。実測はしていないが「同時に開くプロジェクト数 × 1GB + 2GB」くらいから試すとよい。
+#memory=8GB
+
+[experimental]
+# WSL が使い終わったキャッシュを Windows に返す。いまの WSL の既定は dropCache だが、古い版では無効なので明示しておく。
+autoMemoryReclaim=dropCache

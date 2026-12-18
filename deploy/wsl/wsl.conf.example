@@ -1,3 +1,16 @@
 # /etc/wsl.conf （WSL の中。sudo で編集し、Windows 側で `wsl --shutdown` してから起動し直す）
 [boot]
 systemd=true
+
+# ---- ここから下は任意: WSL から Windows 側に届かないようにする（README「WSL の守りを固める」）----
+
+#[interop]
+# WSL から Windows のプログラム（powershell.exe、explorer.exe、git-credential-manager.exe など）を起動できなくする
+#enabled=false
+# Windows の PATH を WSL の PATH に足さない
+#appendWindowsPath=false
+
+#[automount]
+# C: などを /mnt に自動でつながない（必要なら /etc/fstab で読み取り専用でつなぐ）
+#enabled=false
+#mountFsTab=true
