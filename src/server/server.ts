@@ -28,7 +28,7 @@ import {
 } from "./projects.ts";
 import { PushService, type PushPayload } from "./push.ts";
 import { listSkills } from "./skills.ts";
-import { usageReport, usageSummary } from "./usage.ts";
+import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { StateStore, needsAttention, type HookEvent } from "./state.ts";
 import { Tmux, sessionNameFor } from "./tmux.ts";
@@ -83,6 +83,66 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   function someoneWatching(session: string): boolean {
     for (const visible of viewers.get(session)?.values() ?? []) if (visible) return true;
     return false;
+  }
+
+  /**
+   * The usage limit: Claude Code ends a turn with StopFailure / error "rate_limit" when it is hit.
+   * Then one push says so, and another comes when the 5-hour window (estimated from the
+   * transcripts) is over. Held in memory only: a restart forgets the pending reset message.
+   */
+  let limit: { at: number; resetAt: number; session: string } | null = null;
+  let limitTimer: NodeJS.Timeout | undefined;
+
+  function projectUrl(session: string): { name: string; url: string } {
+    const projectId = store.projectOf(session);
+    return {
+      name: projectId ? projectId.split("/").slice(1).join("/") : session,
+      url: projectId ? `/#/p/${encodeURIComponent(projectId)}` : "/",
+    };
+  }
+
+  function onLimitHit(session: string): void {
+    const now = Date.now();
+    const block = usageSummary(now).block;
+    // Hit again before the reset (a retry, another project): one message is enough.
+    const repeat = limit !== null && now < limit.resetAt;
+    // Without a window in progress the reset time is unknown; 5 hours is the longest it can be.
+    const resetAt = block ? block.end : repeat ? limit!.resetAt : now + 5 * 3600_000;
+    limit = { at: now, resetAt, session };
+    log(`usage limit hit in ${session}; reset expected at ${new Date(resetAt).toISOString()}`);
+    clearTimeout(limitTimer);
+    limitTimer = setTimeout(onLimitReset, Math.max(0, resetAt - now) + 60_000);
+    limitTimer.unref?.();
+    if (repeat || push.count() === 0) return;
+    const { name, url } = projectUrl(session);
+    const at = new Date(resetAt);
+    void push
+      .send({
+        title: `${name}：使用量の上限`,
+        body: `上限に達して止まりました。5時間枠のリセットは ${at.getHours()}:${String(at.getMinutes()).padStart(2, "0")} ごろ（推定）。戻ったらまた知らせます。`,
+        tag: "deck-limit",
+        url,
+      })
+      .catch((e) => log(`push failed: ${(e as Error).message}`));
+  }
+
+  function onLimitReset(): void {
+    const hit = limit;
+    limit = null;
+    if (!hit || push.count() === 0) return;
+    const { name, url } = projectUrl(hit.session);
+    void push
+      .send({
+        title: "5時間枠がリセットされました",
+        body: `${name} の続きを始められます（推定の時刻です。週の上限に当たっていた場合は、まだ使えないことがあります）。`,
+        tag: "deck-limit",
+        url,
+      })
+      .catch((e) => log(`push failed: ${(e as Error).message}`));
+  }
+
+  function summaryWithLimit(): UsageSummary & { limit: { at: number; resetAt: number } | null } {
+    return { ...usageSummary(), limit: limit && { at: limit.at, resetAt: limit.resetAt } };
   }
 
   function notifyIfNeeded(session: string, prev: ReturnType<StateStore["hookState"]>, next: ReturnType<StateStore["applyHook"]>, message?: string): void {
@@ -339,10 +399,20 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
         event: body.event,
         notificationType: typeof body.notificationType === "string" ? body.notificationType : undefined,
         message: typeof body.message === "string" ? body.message.slice(0, 300) : undefined,
+        error: typeof body.error === "string" ? body.error.slice(0, 64) : undefined,
       };
       const prev = store.hookState(session);
       const st = store.applyHook(ev);
-      notifyIfNeeded(session, prev, st, ev.event === "Stop" ? ev.message : undefined);
+      // The limit has its own message, so the usual "入力待ち" one is not sent for it.
+      if (ev.event === "StopFailure" && ev.error === "rate_limit") onLimitHit(session);
+      else {
+        // A turn that finished normally means the limit is over, whatever the estimate said.
+        if (ev.event === "Stop" && limit) {
+          limit = null;
+          clearTimeout(limitTimer);
+        }
+        notifyIfNeeded(session, prev, st, ev.event === "Stop" ? ev.message : undefined);
+      }
       return send(res, 200, { ok: true, state: st });
     }
 
@@ -462,7 +532,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     }
 
     if (p === "/api/usage/summary" && method === "GET") {
-      return send(res, 200, usageSummary());
+      return send(res, 200, summaryWithLimit());
     }
     if (p === "/api/usage" && method === "GET") {
       return send(res, 200, usageReport(cfg.ghqRoot));

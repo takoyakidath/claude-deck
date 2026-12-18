@@ -14,6 +14,8 @@ export interface HookEvent {
   event: string;
   notificationType?: string;
   message?: string;
+  /** StopFailure only: the API error type, such as "rate_limit". */
+  error?: string;
 }
 
 interface HookRecord {

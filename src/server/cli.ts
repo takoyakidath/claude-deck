@@ -13,7 +13,7 @@ import { wslExposure } from "./wsl.ts";
 const HERE = path.dirname(fileURLToPath(import.meta.url)); // dist/
 const HOOK_MARK = "# claude-deck-hook";
 /** Events the hook listens to. Kept to long-standing ones so older Claude Code versions accept the settings. */
-const HOOK_EVENTS = ["UserPromptSubmit", "PostToolUse", "PermissionRequest", "Notification", "Stop", "SessionStart", "SessionEnd"];
+const HOOK_EVENTS = ["UserPromptSubmit", "PostToolUse", "PermissionRequest", "Notification", "Stop", "StopFailure", "SessionStart", "SessionEnd"];
 
 const USAGE = `claude-deck <command>
 

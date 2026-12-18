@@ -140,6 +140,8 @@ document.addEventListener("visibilitychange", () => {
 interface UsageSummary {
   now: number;
   block: { start: number; end: number; total: number; messages: number } | null;
+  /** Set while Claude Code is stopped at the usage limit, until the expected reset. */
+  limit: { at: number; resetAt: number } | null;
 }
 let usageSummary: UsageSummary | null = null;
 /** Server clock minus this device's clock, so the countdown matches the server's window. */
@@ -164,6 +166,14 @@ function activeBlock(): (NonNullable<UsageSummary["block"]> & { left: number; ra
   const now = Date.now() + usageSkew;
   if (now >= b.end) return null;
   return { ...b, left: b.end - now, ratio: Math.min(1, Math.max(0, (now - b.start) / (b.end - b.start))) };
+}
+
+/** Time left until the expected reset while stopped at the usage limit, or null. */
+function limitLeft(): number | null {
+  const l = usageSummary?.limit;
+  if (!l) return null;
+  const left = l.resetAt - (Date.now() + usageSkew);
+  return left > 0 ? left : null;
 }
 
 /** 2h13m → "2:13". */
@@ -274,7 +284,18 @@ function showList(): void {
 
   function renderUsage(): void {
     const b = activeBlock();
+    const stopped = limitLeft();
     usageStrip.classList.toggle("idle", !b);
+    usageStrip.classList.toggle("limit", stopped !== null);
+    if (stopped !== null) {
+      usageFill.style.width = `${(b?.ratio ?? 0) * 100}%`;
+      usageText.replaceChildren(
+        h("span", { class: "strong limit-text" }, "上限に到達"),
+        h("span", {}, `あと ${duration(stopped)} でリセット（推定）`),
+        h("span", { class: "muted usage-strip-more" }, "›"),
+      );
+      return;
+    }
     usageFill.style.width = `${(b?.ratio ?? 0) * 100}%`;
     usageText.replaceChildren(
       h("span", { class: "muted" }, "5時間枠"),
@@ -537,8 +558,13 @@ function showTerminal(projectId: string): void {
     const waitingElsewhere = projects.filter((p) => p.id !== projectId && isWaiting(p.state)).length;
     back.textContent = waitingElsewhere ? `← ${waitingElsewhere}` : "←";
     const b = activeBlock();
-    usageChip.classList.toggle("hidden", !b);
-    if (b) {
+    const stopped = limitLeft();
+    usageChip.classList.toggle("hidden", !b && stopped === null);
+    usageChip.classList.toggle("limit", stopped !== null);
+    if (stopped !== null) {
+      usageChip.textContent = `⛔${clock(stopped)}`;
+      usageChip.title = `使用量の上限に到達。あと ${duration(stopped)} でリセット（推定）`;
+    } else if (b) {
       usageChip.textContent = `⏱${clock(b.left)}`;
       usageChip.title = `5時間枠 あと ${duration(b.left)} · ${compact(b.total)} トークン · ${b.messages}回`;
     }
@@ -1041,7 +1067,11 @@ async function showUsage(): Promise<void> {
       handleError(e);
       return;
     }
+    const stopped = limitLeft();
     body.replaceChildren(
+      ...(stopped !== null
+        ? [h("p", { class: "usage-limit" }, `上限に達して止まっています。あと ${duration(stopped)} で5時間枠がリセットされる見込みです（推定）。リセットされたら通知します。`)]
+        : []),
       usageBlockCard(r),
       h("h3", {}, "期間ごと"),
       usageTable("期間", r.periods),

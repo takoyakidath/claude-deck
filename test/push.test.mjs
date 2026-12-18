@@ -78,6 +78,8 @@ const env = {
   CLAUDE_DECK_TMUX_SOCKET: socket,
   CLAUDE_DECK_CLAUDE_COMMAND: fakeClaude,
   CLAUDE_DECK_PORT: "0",
+  // An empty Claude config: the usage summary must not read the real ~/.claude.
+  CLAUDE_CONFIG_DIR: path.join(tmp, "claude-config"),
   CLAUDE_DECK_PUSH_HOSTS: "localhost",
   NODE_EXTRA_CA_CERTS: certFile,
   SHELL: "/bin/bash",
@@ -239,6 +241,29 @@ test("an approval prompt notifies once", async () => {
   const got = received.slice(before);
   assert.equal(got.length, 1);
   assert.equal(decrypt(got[0].body).title, "tester/pushdemo：承認待ち");
+});
+
+test("the usage limit gets its own message, not 入力待ち, and shows on the summary", async () => {
+  const token = fs.readFileSync(path.join(dataDir, "hook-token"), "utf8").trim();
+  const hookPost = (body) =>
+    fetch(`${base}/api/hook`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ session: project.session, ...body }) });
+  const before = received.length;
+  await hookPost({ event: "UserPromptSubmit" });
+  await hookPost({ event: "StopFailure", error: "rate_limit", message: "API Error: Rate limit reached" });
+  // the same limit again (a retry) does not notify twice
+  await hookPost({ event: "StopFailure", error: "rate_limit" });
+  await sleep(700);
+  const got = received.slice(before).map((r) => decrypt(r.body));
+  assert.equal(got.length, 1);
+  assert.equal(got[0].title, "tester/pushdemo：使用量の上限");
+  assert.match(got[0].body, /リセットは \d+:\d\d ごろ/);
+  const summary = await (await fetch(`${base}/api/usage/summary`, { headers: { Cookie: cookie, Origin: base } })).json();
+  assert.ok(summary.limit && summary.limit.resetAt > Date.now(), "the summary says we are stopped");
+  // a turn that finishes normally ends it
+  await hookPost({ event: "UserPromptSubmit" });
+  await hookPost({ event: "Stop" });
+  const after = await (await fetch(`${base}/api/usage/summary`, { headers: { Cookie: cookie, Origin: base } })).json();
+  assert.equal(after.limit, null);
 });
 
 test("a subscription the push service says is gone is dropped", async () => {

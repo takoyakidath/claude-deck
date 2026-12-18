@@ -777,3 +777,21 @@ header .spacer {
 .menu-row button {
   min-width: 64px;
 }
+.usage-strip.limit {
+  border-color: var(--perm);
+}
+.usage-strip .limit-text,
+.usage-chip.limit {
+  color: #ff9c9c;
+}
+.usage-chip.limit {
+  border-color: #6a3030;
+}
+.usage-limit {
+  border: 1px solid var(--perm);
+  background: rgba(224, 108, 108, 0.12);
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin: 8px 0 0;
+  font-size: 14px;
+}
