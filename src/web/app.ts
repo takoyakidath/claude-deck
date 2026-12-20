@@ -479,6 +479,7 @@ function showTerminal(projectId: string): void {
 
   const sendInput = (d: string) => {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "i", d }));
+    setScrolledBack(false); // the server returns to the live screen before typing
   };
   const sendResize = () => {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "r", c: term.cols, r: term.rows }));
@@ -492,13 +493,23 @@ function showTerminal(projectId: string): void {
     fit.fit();
     const sock = new WebSocket(`${proto}//${location.host}/ws/term?session=${encodeURIComponent(project.session)}&cols=${term.cols}&rows=${term.rows}`);
     ws = sock;
+    sock.binaryType = "arraybuffer";
     sock.onopen = () => {
       retry = 0;
       term.reset();
       sendResize();
       sendVisibility();
     };
-    sock.onmessage = (e) => term.write(typeof e.data === "string" ? e.data : "", checkChoicesSoon);
+    sock.onmessage = (e) => {
+      if (typeof e.data === "string") return term.write(e.data, checkChoicesSoon);
+      // Binary frames are control messages from the server.
+      try {
+        const m = JSON.parse(new TextDecoder().decode(e.data as ArrayBuffer)) as { t?: string; back?: boolean };
+        if (m.t === "scrolled") setScrolledBack(m.back === true);
+      } catch {
+        /* not for us */
+      }
+    };
     sock.onclose = (e) => {
       if (ws !== sock || closed) return;
       if (e.code === 4401) {
@@ -629,6 +640,7 @@ function showTerminal(projectId: string): void {
     if (!text && !enter) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(project.session)}/send`, { method: "POST", body: { text, enter } });
+      setScrolledBack(false);
       composer.value = "";
       composer.style.height = "auto";
       fitSoon();
@@ -699,6 +711,72 @@ function showTerminal(projectId: string): void {
     );
   }
 
+  // ---- scrolling back: tmux draws on the alternate screen, so the browser terminal has no
+  // history of its own. A drag (or the mouse wheel) scrolls tmux's history instead.
+  const liveBtn = h("button", { class: "live-btn hidden", onclick: () => sendScroll(-10_000) }, "↓ 最新へ");
+  let scrollPending = 0;
+  let scrollTimer: number | undefined;
+  function setScrolledBack(back: boolean): void {
+    liveBtn.classList.toggle("hidden", !back);
+  }
+  function sendScroll(lines: number): void {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "s", n: lines }));
+  }
+  /** Adds lines to scroll (positive = older) and sends them at most every 50ms. */
+  function queueScroll(lines: number): void {
+    scrollPending += lines;
+    if (scrollTimer !== undefined) return;
+    scrollTimer = window.setTimeout(() => {
+      scrollTimer = undefined;
+      if (scrollPending !== 0) sendScroll(scrollPending);
+      scrollPending = 0;
+    }, 50);
+  }
+  const lineHeight = () => Math.max(8, termEl.clientHeight / Math.max(1, term.rows));
+  function setupScroll(): void {
+    let lastY = 0;
+    let rest = 0;
+    let dragging = false;
+    termEl.addEventListener(
+      "touchstart",
+      (e) => {
+        dragging = e.touches.length === 1;
+        lastY = e.touches[0]?.clientY ?? 0;
+        rest = 0;
+      },
+      { passive: true },
+    );
+    termEl.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!dragging || e.touches.length !== 1) return;
+        e.preventDefault();
+        const y = e.touches[0].clientY;
+        rest += y - lastY; // finger down = older lines
+        lastY = y;
+        const lines = Math.trunc(rest / lineHeight());
+        if (lines !== 0) {
+          rest -= lines * lineHeight();
+          queueScroll(lines);
+        }
+      },
+      { passive: false },
+    );
+    termEl.addEventListener("touchend", () => (dragging = false), { passive: true });
+    let wheelRest = 0;
+    term.attachCustomWheelEventHandler((e) => {
+      const px = e.deltaMode === 1 ? e.deltaY * lineHeight() : e.deltaMode === 2 ? e.deltaY * termEl.clientHeight : e.deltaY;
+      wheelRest -= px; // wheel up (negative delta) = older lines
+      const lines = Math.trunc(wheelRest / lineHeight());
+      if (lines !== 0) {
+        wheelRest -= lines * lineHeight();
+        queueScroll(lines);
+      }
+      e.preventDefault();
+      return false;
+    });
+  }
+
   const view = h(
     "div",
     { class: "page terminal" },
@@ -718,7 +796,7 @@ function showTerminal(projectId: string): void {
       h("button", { class: "icon small danger wide-only", title: "終了", onclick: () => project && confirmKill(project) }, "終了"),
       h("button", { class: "icon small narrow-only", title: "メニュー", onclick: showTerminalMenu }, "⋯"),
     ),
-    termEl,
+    h("div", { class: "term-wrap" }, termEl, liveBtn),
     choicesEl,
     keybar,
     h(
@@ -763,6 +841,7 @@ function showTerminal(projectId: string): void {
   });
   term.open(termEl);
   ro.observe(termEl);
+  setupScroll();
   updateHeader();
   const begin = () => {
     if (!project) {

@@ -252,11 +252,35 @@ header .spacer {
   padding: 6px 8px;
   gap: 6px;
 }
+.term-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
 .term {
   flex: 1;
   min-height: 0;
   padding: 4px 0 0 4px;
   background: var(--bg);
+  /* drags scroll tmux's history (see setupScroll), not the page */
+  touch-action: none;
+}
+.live-btn {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 2;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  border-radius: 999px;
+  padding: 6px 14px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+}
+.live-btn.hidden {
+  display: none;
 }
 .keybar {
   flex: none;
