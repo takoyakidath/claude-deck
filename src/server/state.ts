@@ -77,8 +77,12 @@ const ACTIVE_WINDOW_S = 3;
 /** Seconds of silence after which a "working" hook is treated as finished. */
 const STALE_WORKING_S = 10;
 
+export type Agent = "claude" | "codex";
+
 interface Persisted {
   lastOpened: Record<string, number>;
+  /** The agent each project was last started with; missing means Claude Code. */
+  agents: Record<string, Agent>;
   /** Sessions that existed before; shown as "前回あり" after a reboot. */
   known: Record<string, string>;
 }
@@ -86,14 +90,14 @@ interface Persisted {
 export class StateStore {
   private hooks = new Map<string, HookRecord>();
   private statuses = new Map<string, SessionStatus>();
-  private persisted: Persisted = { lastOpened: {}, known: {} };
+  private persisted: Persisted = { lastOpened: {}, agents: {}, known: {} };
   private readonly file: string;
 
   constructor(dataDir: string) {
     this.file = path.join(dataDir, "state.json");
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, "utf8")) as Partial<Persisted>;
-      this.persisted = { lastOpened: raw.lastOpened ?? {}, known: raw.known ?? {} };
+      this.persisted = { lastOpened: raw.lastOpened ?? {}, agents: raw.agents ?? {}, known: raw.known ?? {} };
     } catch {
       /* first run */
     }
@@ -104,8 +108,10 @@ export class StateStore {
     fs.writeFileSync(this.file, JSON.stringify(this.persisted, null, 2) + "\n", { mode: 0o600 });
   }
 
-  markOpened(projectId: string, session: string, now = Date.now()): void {
+  markOpened(projectId: string, session: string, now = Date.now(), agent?: Agent): void {
     this.persisted.lastOpened[projectId] = now;
+    if (agent === "codex") this.persisted.agents[projectId] = "codex";
+    else if (agent === "claude") delete this.persisted.agents[projectId];
     this.persisted.known[session] = projectId;
     this.save();
   }
@@ -115,6 +121,10 @@ export class StateStore {
     this.hooks.delete(session);
     this.statuses.delete(session);
     this.save();
+  }
+
+  agentOf(projectId: string): Agent {
+    return this.persisted.agents[projectId] ?? "claude";
   }
 
   lastOpened(projectId: string): number {

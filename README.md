@@ -377,6 +377,15 @@ services:
 - **気づき**：タブのタイトルに入力待ちの数が出ます。開いていない別のプロジェクトが入力待ちになると、画面の上に小さく知らせが出ます。ページを閉じていても知りたいときは、下のプッシュ通知を使います
 - WSL のターミナルから同じセッションに入るには: `tmux -L claude-deck attach -t <セッション名>`（`tmux -L claude-deck ls` で一覧）
 
+## Codex（OpenAI Codex CLI）
+
+プロジェクトを開くときに「Claude / Codex」を選べます。前に選んだほうが次も選ばれた状態で出ます。Codex で開いたプロジェクトは一覧に「Codex」と出ます。
+
+- 先に WSL に Codex を入れてログインしておいてください（`./bin/claude-deck doctor` に入っているかが出ます。入っていなくても NG にはなりません）
+- 「新しく始める」は `codex`、「続きから」は `codex resume --last`（そのフォルダでいちばん最近の会話）で起動します
+- ターミナル・入力欄・キーの帯・スクロール・履歴・終了・ブラウザは Claude Code と同じように使えます
+- **まだできないこと**：状態（作業中 / 入力待ち）は Claude Code の hooks が使えないので、画面の動きからの推測（「（推測）」と出ます）です。承認待ちは分からず、プッシュ通知も来ません（推測の状態では送らないため）。使用量の表・上限の通知・Skill の一覧は Claude Code のものなので、Codex のターミナルには出しません。承認・選択の大きなボタンは Claude Code の画面の形を読んでいるので、Codex では出ないことがあります
+
 ## Skill
 
 ターミナルの入力欄の左の「Skill」を押すと、そのプロジェクトで `/名前` として呼べる Claude Code の Skill の一覧が出ます。
@@ -468,6 +477,7 @@ Claude が返事を終えたとき（入力待ち）と、承認を求めたと�
 | `defaultOwner` | `CLAUDE_DECK_DEFAULT_OWNER` | ユーザー名 | 新規作成時の owner の初期値 |
 | `tmuxSocket` | `CLAUDE_DECK_TMUX_SOCKET` | `claude-deck` | `tmux -L` の名前。普段の tmux とは別 |
 | `claudeCommand` | `CLAUDE_DECK_CLAUDE_COMMAND` | `claude` | 起動コマンド（例 `claude --permission-mode acceptEdits`） |
+| `codexCommand` | `CLAUDE_DECK_CODEX_COMMAND` | `codex` | Codex で開くときの起動コマンド。「続きから」は後ろに `resume --last` を付けます |
 | `allowRemoteBind` | `CLAUDE_DECK_ALLOW_REMOTE_BIND` | `false` | |
 | `allowedOrigins` | `CLAUDE_DECK_ALLOWED_ORIGINS`（カンマ区切り） | `[]` | 例 `["https://mypc.example-tailnet.ts.net"]` |
 | `secureCookie` | | `auto` | `auto` は X-Forwarded-Proto が https の時だけ Secure を付ける（`always` / `never` も可） |
@@ -526,7 +536,7 @@ npm test     # build してから、本物の tmux と偽の claude で結合テ
 ## 確認できていること / できていないこと
 
 - 確認済み（Linux コンテナ、tmux、Node 22）：だれも見ていないときに tmux を見る間隔を延ばし、次に開いたときに最新の状態を取り直すこと、使用量の集計（同じメッセージの重複を数えないこと、5時間枠・期間・プロジェクト・モデルごと）、上限の通知（`StopFailure` の `rate_limit` を手で送って、1回だけ届くこと・「入力待ち」と二重にならないこと・普通に終わったターンで解除されること）、`doctor` の「Windows 側への届き方」の表示（WSL の /proc をまねたファイルで確認）、ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、承認・選択の画面からボタンにする選択肢の読み取り（画面の文字の見本で確認）、Cloudflare Access のトークンの確認（手元で作った鍵で、署名・鍵の取り違え・アプリ・発行元・期限・メールの各ずれが 403 になること、WebSocket も同じ）、WebSocket の生存確認（応えなくなった接続が切られること）、トンネルのトークンの保存（権限 600、画面に出さない）、コンテナの画面（偽の Docker で、一覧・compose の名前・GPU の有無・ログの取り出しと色の記号の除去・おかしな ID の拒否・GET しか送らないこと）、ブラウザの起動・止まったときの再起動・タブ一覧・画面の中継とタップ/スクロール/文字/キーの受け渡し・http/https 以外を開かないこと（本物の Chromium の代わりに、同じ DevTools の呼び出しに答える偽物で確認）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
-- **未確認**：本物の上限に当たったときに `StopFailure`（`rate_limit`）が届くか（公式ドキュメントに沿って書いていますが、手元では上限に当たっていません）、5時間枠の推定と本当のリセット時刻のずれ、リセットの通知が実際に届くか（時間がかかるので自動のテストでは見ていません）、使用量の画面・一覧の行・ターミナルの「⋯」メニューの iPhone での見た目、Windows / WSL2 での常駐化の手順、`wsl.conf` の守りの設定を入れた実機での動き、メモリ使用量やファンの音の変化、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、承認ボタンと一覧の並びの iPhone での見た目、本物の承認画面での読み取り、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き、本物の Cloudflare Access と cloudflared を通した接続（Access のログイン、期限切れでの読み込み直し、iPhone のホーム画面のアプリでの動き）、スマホを戻したときのつなぎ直し、本物の Docker（rootless）と GPU で動くこと、コンテナの画面の iPhone での見た目
+- **未確認**：本物の Codex での起動と `resume --last`（確認環境に Codex が無く、Codex の代わりの偽物で確認）、Codex が動いている間に「Codex停止」にならないか（プロセス名 `codex` で見ています）、本物の上限に当たったときに `StopFailure`（`rate_limit`）が届くか（公式ドキュメントに沿って書いていますが、手元では上限に当たっていません）、5時間枠の推定と本当のリセット時刻のずれ、リセットの通知が実際に届くか（時間がかかるので自動のテストでは見ていません）、使用量の画面・一覧の行・ターミナルの「⋯」メニューの iPhone での見た目、Windows / WSL2 での常駐化の手順、`wsl.conf` の守りの設定を入れた実機での動き、メモリ使用量やファンの音の変化、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、承認ボタンと一覧の並びの iPhone での見た目、本物の承認画面での読み取り、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き、本物の Cloudflare Access と cloudflared を通した接続（Access のログイン、期限切れでの読み込み直し、iPhone のホーム画面のアプリでの動き）、スマホを戻したときのつなぎ直し、本物の Docker（rootless）と GPU で動くこと、コンテナの画面の iPhone での見た目
 
 ## ライセンス
 
