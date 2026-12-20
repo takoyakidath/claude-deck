@@ -39,6 +39,7 @@ async function main(): Promise<void> {
       event: input.hook_event_name,
       notificationType: input.notification_type,
       message,
+      error: typeof input.error === "string" ? input.error.slice(0, 64) : undefined,
     }),
     signal: AbortSignal.timeout(1500),
   });
