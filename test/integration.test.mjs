@@ -199,6 +199,46 @@ test("terminal websocket attaches and shows the session", async () => {
   ws.close();
 });
 
+test("dragging scrolls tmux's history; typing returns to the live screen first", async () => {
+  const ws = new WebSocket(`${base.replace("http", "ws")}/ws/term?session=${project.session}&cols=100&rows=30`, {
+    headers: { Origin: base, Cookie: cookie },
+  });
+  let out = "";
+  const control = [];
+  ws.on("message", (d, isBinary) => (isBinary ? control.push(JSON.parse(d.toString())) : (out += d.toString())));
+  await new Promise((r, j) => (ws.on("open", r), ws.on("error", j)));
+  // Fill tmux's history without waiting on the fake claude (it takes a second per line).
+  const pane = execFileSync("tmux", ["-L", socket, "display-message", "-p", "-t", `=${project.session}:`, "#{pane_tty}"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(pane, Array.from({ length: 80 }, (_, i) => `history-${i}`).join("\r\n") + "\r\n");
+  await waitFor(async () => out.includes("history-79"), "history to fill");
+  const inMode = () =>
+    execFileSync("tmux", ["-L", socket, "display-message", "-p", "-t", `=${project.session}:`, "#{pane_in_mode}"], { encoding: "utf8" }).trim();
+
+  ws.send(JSON.stringify({ t: "s", n: 20 }));
+  await waitFor(async () => control.length >= 1, "scroll answer");
+  assert.deepEqual(control.at(-1), { t: "scrolled", back: true });
+  assert.equal(inMode(), "1");
+  // back down past the bottom leaves copy mode
+  ws.send(JSON.stringify({ t: "s", n: -50 }));
+  await waitFor(async () => control.length >= 2, "scroll answer");
+  assert.deepEqual(control.at(-1), { t: "scrolled", back: false });
+  assert.equal(inMode(), "0");
+
+  // a key typed while scrolled back reaches the program, not copy mode
+  ws.send(JSON.stringify({ t: "s", n: 10 }));
+  ws.send(JSON.stringify({ t: "i", d: "after-scroll\r" }));
+  await waitFor(async () => out.includes("got: after-scroll"), "input after scrolling");
+  assert.equal(inMode(), "0");
+
+  // "↓ 最新へ" leaves at once
+  ws.send(JSON.stringify({ t: "s", n: 10 }));
+  ws.send(JSON.stringify({ t: "s", n: -10000 }));
+  await waitFor(async () => control.length >= 5, "scroll answers");
+  assert.deepEqual(control.at(-1), { t: "scrolled", back: false });
+  assert.equal(inMode(), "0");
+  ws.close();
+});
+
 test("composer text is pasted and submitted; Stop hook updates state and last message", async () => {
   const r = await req(`/api/sessions/${project.session}/send`, { method: "POST", body: { text: "こんにちは", enter: true } });
   assert.equal(r.status, 200);

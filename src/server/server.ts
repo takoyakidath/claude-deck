@@ -503,6 +503,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
         const body = await readJson(req);
         const text = typeof body.text === "string" ? body.text : "";
         if (text.length > 100_000) throw new UserError("長すぎます");
+        await backToLive(name);
         if (text.length > 0) await tmux.paste(name, text);
         if (body.enter === true) {
           await new Promise((r) => setTimeout(r, 120));
@@ -556,6 +557,13 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     relayTab(browser.connect(page.id), ws, log);
   }
 
+  /** Sessions a terminal scrolled back into tmux's history; input first returns them to live. */
+  const scrolledBack = new Set<string>();
+  async function backToLive(name: string): Promise<void> {
+    if (!scrolledBack.delete(name)) return;
+    await tmux.leaveScroll(name).catch(() => {});
+  }
+
   async function attach(ws: WebSocket, url: URL): Promise<void> {
     const name = sessionFromParam(url.searchParams.get("session") ?? "");
     if (!name || !(await tmux.hasSession(name))) {
@@ -577,16 +585,39 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     term.onExit(() => {
       if (ws.readyState === ws.OPEN) ws.close(4000, "detached");
     });
+    // Messages run one after another: a key typed right after a scroll must wait until tmux
+    // has left copy mode, or copy mode would take it as a command.
+    let queue: Promise<void> = Promise.resolve();
+    const later = (fn: () => Promise<void>) => (queue = queue.then(fn).catch(() => {}));
     ws.on("message", (raw) => {
-      let msg: { t?: string; d?: string; c?: number; r?: number };
+      let msg: { t?: string; d?: string; c?: number; r?: number; n?: number };
       try {
         msg = JSON.parse(raw.toString());
       } catch {
         return;
       }
       if (msg.t === "i" && typeof msg.d === "string") {
-        term.write(msg.d);
-        if (/[\r1-9]/.test(msg.d)) store.noteUserInput(name);
+        const d = msg.d;
+        later(async () => {
+          await backToLive(name);
+          term.write(d);
+          if (/[\r1-9]/.test(d)) store.noteUserInput(name);
+        });
+      } else if (msg.t === "s" && typeof msg.n === "number" && Number.isFinite(msg.n)) {
+        const n = msg.n;
+        later(async () => {
+          let back: boolean;
+          if (n <= -10_000) {
+            await tmux.leaveScroll(name);
+            back = false;
+          } else {
+            back = await tmux.scroll(name, n);
+          }
+          if (back) scrolledBack.add(name);
+          else scrolledBack.delete(name);
+          // Binary frame: text frames are terminal output, this is a control message.
+          if (ws.readyState === ws.OPEN) ws.send(Buffer.from(JSON.stringify({ t: "scrolled", back })));
+        });
       } else if (msg.t === "v") {
         watchers.set(ws, (msg as { v?: unknown }).v === true);
       } else if (msg.t === "r") {

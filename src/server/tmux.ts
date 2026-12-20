@@ -94,6 +94,34 @@ export class Tmux {
     await this.sendKeys(opts.name, ["Enter"]);
   }
 
+  /**
+   * Scrolls the pane through tmux's history (copy mode), for touch screens where the browser
+   * terminal has no scrollback of its own: tmux draws on the alternate screen.
+   * lines > 0 goes back in history; scrolling back to the bottom leaves copy mode (-e).
+   * Returns whether the pane is still scrolled back.
+   */
+  async scroll(name: string, lines: number): Promise<boolean> {
+    const t = `=${name}:`;
+    const n = String(Math.min(10_000, Math.abs(Math.trunc(lines))));
+    if (lines > 0) {
+      await this.run(["copy-mode", "-e", "-t", t]);
+      await this.run(["send-keys", "-t", t, "-X", "-N", n, "scroll-up"]);
+    } else if (lines < 0) {
+      if (!(await this.inMode(name))) return false;
+      await this.run(["send-keys", "-t", t, "-X", "-N", n, "scroll-down"]);
+    }
+    return this.inMode(name);
+  }
+
+  async inMode(name: string): Promise<boolean> {
+    return (await this.run(["display-message", "-p", "-t", `=${name}:`, "#{pane_in_mode}"])).trim() === "1";
+  }
+
+  /** Back to the live screen, so typed keys reach Claude Code and not copy mode. */
+  async leaveScroll(name: string): Promise<void> {
+    await this.run(["copy-mode", "-q", "-t", `=${name}:`]);
+  }
+
   async killSession(name: string): Promise<void> {
     await this.run(["kill-session", "-t", `=${name}`]);
   }
