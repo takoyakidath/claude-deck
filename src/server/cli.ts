@@ -22,6 +22,8 @@ const USAGE = `claude-deck <command>
   install-hooks      Claude Code の hooks を ~/.claude/settings.json に追加する（--dry-run で表示だけ）
   uninstall-hooks    追加した hooks を外す
   install-service    systemd ユーザーサービスのファイルを書き出す
+  set-tunnel-token   Cloudflare Tunnel のトークンを保存する（権限 600。--stdin で標準入力から1行）
+  install-tunnel-service  cloudflared を systemd ユーザーサービスにするファイルを書き出す
   doctor             必要なものがそろっているか確かめる
 `;
 
@@ -38,6 +40,10 @@ async function main(argv: string[]): Promise<number> {
       return uninstallHooks();
     case "install-service":
       return installService();
+    case "set-tunnel-token":
+      return setTunnelTokenCmd(rest.includes("--stdin"));
+    case "install-tunnel-service":
+      return installTunnelService();
     case "doctor":
       return doctor();
     default:
@@ -51,7 +57,13 @@ async function serve(): Promise<number> {
   const secrets = loadSecrets(cfg.dataDir);
   // Replaces the list of push service hosts; meant for testing against a local push server.
   const pushHosts = process.env.CLAUDE_DECK_PUSH_HOSTS?.split(",").map((h) => h.trim()).filter(Boolean);
-  const srv = await startServer(cfg, secrets, { pushHostSuffixes: pushHosts?.length ? pushHosts : undefined });
+  // Tests only: fetch Cloudflare Access signing keys from a local server. Loopback addresses only.
+  const certs = process.env.CLAUDE_DECK_CF_ACCESS_CERTS_URL;
+  if (certs && !/^http:\/\/127\.0\.0\.1:\d+\//.test(certs)) throw new Error("CLAUDE_DECK_CF_ACCESS_CERTS_URL is for tests and must be http://127.0.0.1:<port>/...");
+  const srv = await startServer(cfg, secrets, {
+    pushHostSuffixes: pushHosts?.length ? pushHosts : undefined,
+    accessCertsUrl: certs || undefined,
+  });
   const stop = () => {
     // tmux sessions keep running; only the web server stops.
     srv.close().finally(() => process.exit(0));
@@ -220,6 +232,82 @@ WantedBy=default.target
   return 0;
 }
 
+/** The Cloudflare Tunnel token lives here, as TUNNEL_TOKEN=..., readable only by this user. */
+function tunnelEnvPath(dataDir: string): string {
+  return path.join(dataDir, "cloudflared.env");
+}
+
+async function setTunnelTokenCmd(fromStdin: boolean): Promise<number> {
+  const cfg = loadConfig();
+  let token: string;
+  if (fromStdin) {
+    const chunks: Buffer[] = [];
+    for await (const c of process.stdin) chunks.push(c as Buffer);
+    token = Buffer.concat(chunks).toString("utf8").split("\n")[0];
+  } else {
+    if (!process.stdin.isTTY) {
+      console.error("端末から実行するか、--stdin を付けてください");
+      return 1;
+    }
+    token = await ask("トンネルのトークン（表示されません）: ", true);
+  }
+  token = token.trim();
+  // The dashboard's install command may be pasted whole; keep only the token at its end.
+  token = token.split(/\s+/).pop() ?? "";
+  if (!/^[A-Za-z0-9+/=_-]{40,}$/.test(token)) {
+    console.error("トークンの形ではありません。Cloudflare の画面に出る長い文字列（eyJ… で始まるもの）を貼ってください");
+    return 1;
+  }
+  fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
+  const file = tunnelEnvPath(cfg.dataDir);
+  fs.writeFileSync(file, `TUNNEL_TOKEN=${token}\n`, { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+  console.log(`保存しました: ${file}（権限 600）。リポジトリには入りません。`);
+  return 0;
+}
+
+function installTunnelService(): number {
+  const cfg = loadConfig();
+  const cloudflared = which("bash", ["-lc", "command -v cloudflared"]);
+  if (!cloudflared) {
+    console.error("cloudflared が見つかりません。README の「Cloudflare Tunnel で外から使う」の手順で入れてください。");
+    return 1;
+  }
+  const envFile = tunnelEnvPath(cfg.dataDir);
+  if (!fs.existsSync(envFile)) {
+    console.error(`トークンがまだありません。先に claude-deck set-tunnel-token を実行してください（${envFile}）`);
+    return 1;
+  }
+  const unitDir = path.join(process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), ".config"), "systemd", "user");
+  const unit = path.join(unitDir, "claude-deck-tunnel.service");
+  const content = `[Unit]
+Description=Cloudflare Tunnel for claude-deck
+After=network-online.target claude-deck.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# TUNNEL_TOKEN comes from this file (mode 600), so the token is never written into the unit.
+EnvironmentFile=${envFile}
+ExecStart=${cloudflared} tunnel --no-autoupdate run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+`;
+  fs.mkdirSync(unitDir, { recursive: true });
+  fs.writeFileSync(unit, content);
+  console.log(`書き出しました: ${unit}
+
+続けてこれを実行してください:
+  systemctl --user daemon-reload
+  systemctl --user enable --now claude-deck-tunnel
+  journalctl --user -u claude-deck-tunnel -f   # 「Registered tunnel connection」が出れば OK
+`);
+  return 0;
+}
+
 function which(cmd: string, args: string[]): string | null {
   try {
     return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\n")[0];
@@ -261,6 +349,19 @@ function doctor(): number {
   }
   line(hooks, "hooks", hooks ? "入っています" : "未設定（claude-deck install-hooks）。無くても動きますが状態判定が推測になります");
   line(true, "listen", `${cfg.host}:${cfg.port}`);
+  if (cfg.cloudflareAccessTeam) {
+    line(true, "cloudflare-access", `https://${cfg.cloudflareAccessTeam}.cloudflareaccess.com のトークンが無いと 403`);
+    const cf = which("bash", ["-lc", "command -v cloudflared"]);
+    line(!!cf, "cloudflared", cf ?? "見つかりません（README の「Cloudflare Tunnel で外から使う」）");
+    const envFile = tunnelEnvPath(cfg.dataDir);
+    if (!fs.existsSync(envFile)) line(false, "tunnel-token", `未保存（claude-deck set-tunnel-token）`);
+    else {
+      const mode = fs.statSync(envFile).mode & 0o777;
+      line(mode === 0o600, "tunnel-token", mode === 0o600 ? envFile : `${envFile} の権限が ${mode.toString(8)} です（chmod 600）`);
+    }
+    line(cfg.allowedOrigins.some((o) => o.startsWith("https://")), "allowedOrigins", cfg.allowedOrigins.join(", ") || "公開ホスト名（https://...）を入れてください");
+    line(cfg.secureCookie !== "never", "secureCookie", cfg.secureCookie === "never" ? "never は使えません（always に）" : cfg.secureCookie);
+  }
   if (cfg.browserEnabled) {
     const chrome = cfg.browserCommand === "auto" ? findChromium() : fs.existsSync(cfg.browserCommand) ? cfg.browserCommand : null;
     line(!!chrome, "browser", chrome ?? "Chromium が見つかりません（npx -y playwright@latest install --with-deps chromium）");

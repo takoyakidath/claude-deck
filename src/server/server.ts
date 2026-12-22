@@ -30,6 +30,7 @@ import { PushService, type PushPayload } from "./push.ts";
 import { listSkills } from "./skills.ts";
 import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
+import { AccessVerifier } from "./access.ts";
 import { StateStore, needsAttention, type HookEvent } from "./state.ts";
 import { Tmux, sessionNameFor } from "./tmux.ts";
 
@@ -44,6 +45,8 @@ export interface DeckServer {
 export interface ServerOptions {
   webDir?: string;
   log?: (m: string) => void;
+  /** Tests only: where Cloudflare Access signing keys are fetched from. */
+  accessCertsUrl?: string;
   /** Tests only: push host allowlist and extra web-push options. */
   pushHostSuffixes?: string[];
   pushSendExtra?: Record<string, unknown>;
@@ -61,6 +64,18 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   }
   if (cfg.allowedTailscaleUsers.length > 0) {
     log(`Tailscale ログイン制限: ${cfg.allowedTailscaleUsers.join(", ")} 以外は 403（localhost 直アクセスも不可）`);
+  }
+  const access = cfg.cloudflareAccessTeam
+    ? new AccessVerifier(
+        { team: cfg.cloudflareAccessTeam, aud: cfg.cloudflareAccessAud, emails: cfg.cloudflareAccessEmails, certsUrl: opts.accessCertsUrl },
+        log,
+      )
+    : null;
+  if (access) {
+    log(
+      `Cloudflare Access: ${access.issuer} のトークンが無いリクエストは 403（localhost 直アクセスも不可）` +
+        (cfg.cloudflareAccessEmails.length > 0 ? `、通すのは ${cfg.cloudflareAccessEmails.join(", ")} だけ` : ""),
+    );
   }
   if (!isLoopback(cfg.host)) log(`警告: ${cfg.host} で待ち受けます。Tailscale 以外から届かないことを必ず確認してください。`);
 
@@ -220,6 +235,32 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     return !!login && cfg.allowedTailscaleUsers.includes(login);
   }
 
+  /**
+   * The gate in front of everything but the hook endpoint: the Tailscale login allowlist, or with a
+   * Cloudflare Tunnel, a valid Cloudflare Access token for this application.
+   */
+  const refusedLogged = new Map<string, number>();
+  async function gateOk(req: http.IncomingMessage): Promise<boolean> {
+    if (access) {
+      const raw = req.headers["cf-access-jwt-assertion"];
+      const r = await access.verify(Array.isArray(raw) ? raw[0] : raw);
+      if (!r.ok) {
+        // One line per reason a minute, so a scan of the tunnel can't fill the log.
+        const reason = r.reason ?? "refused";
+        if (Date.now() - (refusedLogged.get(reason) ?? 0) > 60_000) {
+          refusedLogged.set(reason, Date.now());
+          log(`refused: Cloudflare Access (${reason})`);
+        }
+      }
+      return r.ok;
+    }
+    if (!tailscaleUserOk(req)) {
+      log("refused: Tailscale login not in allowedTailscaleUsers");
+      return false;
+    }
+    return true;
+  }
+
   function requestHost(req: http.IncomingMessage): string | undefined {
     const xf = req.headers["x-forwarded-host"];
     return (Array.isArray(xf) ? xf[0] : xf) ?? req.headers.host;
@@ -363,10 +404,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     const method = req.method ?? "GET";
     const isHook = p === "/api/hook" && method === "POST";
 
-    if (!isHook && !tailscaleUserOk(req)) {
-      log("refused: Tailscale login not in allowedTailscaleUsers");
-      return send(res, 403, "forbidden");
-    }
+    if (!isHook && !(await gateOk(req))) return send(res, 403, "forbidden");
 
     if (!isHook) {
       // Someone is looking again: bring the state up to date before answering.
@@ -599,15 +637,36 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
 
   // ---- terminal WebSocket ----
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
-  server.on("upgrade", (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
+  // Keepalive: a ping every 25 s keeps proxies that close quiet connections (Cloudflare does) from
+  // dropping a terminal nobody is typing in, and a client that missed the last ping (a phone that went
+  // to sleep without closing its socket) is cut off so its resources are freed.
+  const alive = new WeakMap<WebSocket, boolean>();
+  const heartbeat = setInterval(() => {
+    for (const c of wss.clients) {
+      if (alive.get(c) === false) {
+        c.terminate();
+        continue;
+      }
+      alive.set(c, false);
+      try {
+        c.ping();
+      } catch {
+        /* closing */
+      }
+    }
+  }, cfg.wsPingSeconds * 1000);
+  heartbeat.unref();
+  server.on("upgrade", async (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
     const url = new URL(req.url ?? "/", "http://x");
     const known = url.pathname === "/ws/term" || (url.pathname === "/ws/browser" && browser !== null);
-    if (!known || !tailscaleUserOk(req) || !isAuthed(req) || !originOk(req)) {
+    if (!known || !isAuthed(req) || !originOk(req) || !(await gateOk(req))) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
+      alive.set(ws, true);
+      ws.on("pong", () => alive.set(ws, true));
       if (url.pathname === "/ws/browser") void attachBrowser(ws, url);
       else void attach(ws, url);
     });
@@ -722,6 +781,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     async close() {
       stopped = true;
       clearTimeout(pollTimer);
+      clearInterval(heartbeat);
       for (const c of wss.clients) c.terminate();
       await browser?.stop();
       await new Promise<void>((r) => server.close(() => r()));

@@ -53,13 +53,37 @@ const app = document.getElementById("app")!;
 
 // ---------- API ----------
 class AuthError extends Error {}
+
+/** After this long in the background, sockets are reopened rather than trusted. */
+const AWAY_RECONNECT_MS = 15_000;
+
+/**
+ * Behind Cloudflare Access, an expired Access login turns API calls into a redirect to the Access
+ * login page, which fetch can't follow. Reloading the page sends the person through that login.
+ * Guarded so a misconfiguration can't reload in a loop.
+ */
+function accessLoginExpired(): void {
+  const last = Number(sessionStorage.getItem("deck-access-reload") ?? 0);
+  if (Date.now() - last < 15_000) {
+    toast("ログインの確認ができません。ページを開き直してください。", "error");
+    return;
+  }
+  sessionStorage.setItem("deck-access-reload", String(Date.now()));
+  location.reload();
+}
+
 async function api<T>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
   const res = await fetch(path, {
     method: opts.method ?? "GET",
     headers: opts.body !== undefined ? { "Content-Type": "application/json" } : {},
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     credentials: "same-origin",
+    redirect: "manual",
   });
+  if (res.type === "opaqueredirect") {
+    accessLoginExpired();
+    throw new Error("ログインし直しています");
+  }
   if (res.status === 401 && path !== "/api/login") throw new AuthError();
   const ct = res.headers.get("content-type") ?? "";
   const data = ct.includes("json") ? await res.json() : await res.text();
@@ -542,9 +566,18 @@ function showTerminal(projectId: string): void {
         return;
       }
       retry += 1;
+      // A socket that keeps failing may mean the Cloudflare Access login ran out; api() notices.
+      if (retry === 3) api("/api/me").catch(() => {});
       const wait = Math.min(10_000, 500 * 2 ** Math.min(retry, 5));
       retryTimer = window.setTimeout(connect, wait);
     };
+  }
+  /** Drops the current socket without the retry logic and opens a fresh one. */
+  function reconnect(): void {
+    const old = ws;
+    ws = null;
+    old?.close();
+    connect();
   }
 
   function updateHeader(): void {
@@ -848,9 +881,18 @@ function showTerminal(projectId: string): void {
   function sendVisibility(): void {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "v", v: document.visibilityState === "visible" }));
   }
+  // A phone that was locked or in another app may come back to a socket that looks open but is dead,
+  // so after a while away the terminal always reconnects (the screen is redrawn from tmux).
+  let hiddenAt = 0;
   const onVisible = () => {
     sendVisibility();
-    if (document.visibilityState === "visible" && (!ws || ws.readyState === WebSocket.CLOSED)) connect();
+    if (document.visibilityState !== "visible") {
+      hiddenAt = Date.now();
+      return;
+    }
+    const away = hiddenAt ? Date.now() - hiddenAt : 0;
+    hiddenAt = 0;
+    if (!ws || ws.readyState >= WebSocket.CLOSING || away > AWAY_RECONNECT_MS) reconnect();
   };
   document.addEventListener("visibilitychange", onVisible);
 
@@ -1372,7 +1414,9 @@ async function showBrowser(targetId: string): Promise<void> {
         toast(m.message, "error");
       }
     };
+    const sock = ws;
     ws.onclose = (ev) => {
+      if (ws !== sock) return;
       ws = null;
       if (closed) return;
       if (ev.code === 4401) return showLogin();
@@ -1383,6 +1427,7 @@ async function showBrowser(targetId: string): Promise<void> {
       }
       status.textContent = "切れました。つなぎ直しています…";
       retry += 1;
+      if (retry === 3) api("/api/me").catch(() => {});
       retryTimer = window.setTimeout(connect, Math.min(10_000, 500 * 2 ** Math.min(retry, 5)));
     };
   }
@@ -1489,9 +1534,28 @@ async function showBrowser(targetId: string): Promise<void> {
     h("div", { class: "composer" }, textInput, h("button", { class: "primary", onclick: typeText }, "入力")),
   );
   if (!current) status.textContent = "タブがありません。＋で開いてください。";
+  let hiddenAt = 0;
+  const onVisible = () => {
+    if (document.visibilityState !== "visible") {
+      hiddenAt = Date.now();
+      return;
+    }
+    const away = hiddenAt ? Date.now() - hiddenAt : 0;
+    hiddenAt = 0;
+    if (closed || !current) return;
+    if (!ws || ws.readyState >= WebSocket.CLOSING || away > AWAY_RECONNECT_MS) {
+      clearTimeout(retryTimer);
+      const old = ws;
+      ws = null;
+      old?.close();
+      connect();
+    }
+  };
+  document.addEventListener("visibilitychange", onVisible);
   mount(view, () => {
     closed = true;
     clearTimeout(retryTimer);
+    document.removeEventListener("visibilitychange", onVisible);
     ws?.close();
   });
   connect();

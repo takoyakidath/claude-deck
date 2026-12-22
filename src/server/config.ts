@@ -30,6 +30,18 @@ export interface Config {
    * which only tailscale serve adds; direct requests to 127.0.0.1 are refused.
    */
   allowedTailscaleUsers: string[];
+  /**
+   * Cloudflare Access in front of a Cloudflare Tunnel. When team and aud are set, every request except
+   * the hook endpoint needs a valid Access token (Cf-Access-Jwt-Assertion) for this application;
+   * direct requests to 127.0.0.1 are refused. Team is the Zero Trust team name ("myteam" or
+   * "myteam.cloudflareaccess.com"), aud the application's Audience (AUD) tag. Neither is a secret.
+   */
+  cloudflareAccessTeam: string;
+  cloudflareAccessAud: string;
+  /** Optional: Access logins (email) allowed in, on top of the Access policy. Empty means any the policy lets through. */
+  cloudflareAccessEmails: string[];
+  /** Seconds between WebSocket pings (keepalive through proxies, and cutting off dead clients). */
+  wsPingSeconds: number;
   /** Seconds a login stays valid. */
   sessionTtlSeconds: number;
   /** State poll interval in milliseconds. */
@@ -104,6 +116,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     secureCookie: "auto",
     allowedOrigins: [],
     allowedTailscaleUsers: [],
+    cloudflareAccessTeam: "",
+    cloudflareAccessAud: "",
+    cloudflareAccessEmails: [],
+    wsPingSeconds: 25,
     sessionTtlSeconds: 7 * 24 * 3600,
     pollIntervalMs: 2000,
     idlePollAfterSeconds: 120,
@@ -136,6 +152,31 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   if (!Array.isArray(cfg.allowedTailscaleUsers)) throw new Error("allowedTailscaleUsers must be an array");
   cfg.allowedTailscaleUsers = cfg.allowedTailscaleUsers.map((u) => String(u).trim().toLowerCase()).filter(Boolean);
+  if (env.CLAUDE_DECK_CF_ACCESS_TEAM !== undefined) cfg.cloudflareAccessTeam = env.CLAUDE_DECK_CF_ACCESS_TEAM;
+  if (env.CLAUDE_DECK_CF_ACCESS_AUD !== undefined) cfg.cloudflareAccessAud = env.CLAUDE_DECK_CF_ACCESS_AUD;
+  if (env.CLAUDE_DECK_CF_ACCESS_EMAILS !== undefined) {
+    cfg.cloudflareAccessEmails = env.CLAUDE_DECK_CF_ACCESS_EMAILS.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  cfg.cloudflareAccessTeam = String(cfg.cloudflareAccessTeam ?? "").trim().toLowerCase().replace(/^https:\/\//, "").replace(/\.cloudflareaccess\.com\/?$/, "");
+  cfg.cloudflareAccessAud = String(cfg.cloudflareAccessAud ?? "").trim();
+  if (!Array.isArray(cfg.cloudflareAccessEmails)) throw new Error("cloudflareAccessEmails must be an array");
+  cfg.cloudflareAccessEmails = cfg.cloudflareAccessEmails.map((u) => String(u).trim().toLowerCase()).filter(Boolean);
+  if (!!cfg.cloudflareAccessTeam !== !!cfg.cloudflareAccessAud) {
+    throw new Error("cloudflareAccessTeam と cloudflareAccessAud は両方入れてください");
+  }
+  if (cfg.cloudflareAccessTeam && !/^[a-z0-9-]+$/.test(cfg.cloudflareAccessTeam)) {
+    throw new Error(`invalid cloudflareAccessTeam: ${cfg.cloudflareAccessTeam}`);
+  }
+  if (cfg.cloudflareAccessEmails.length > 0 && !cfg.cloudflareAccessTeam) {
+    throw new Error("cloudflareAccessEmails を使うには cloudflareAccessTeam と cloudflareAccessAud も入れてください");
+  }
+  if (cfg.cloudflareAccessTeam && cfg.allowedTailscaleUsers.length > 0) {
+    throw new Error("allowedTailscaleUsers と Cloudflare Access は同時に使えません。どちらか一方にしてください");
+  }
+  if (env.CLAUDE_DECK_WS_PING_SECONDS) cfg.wsPingSeconds = Number(env.CLAUDE_DECK_WS_PING_SECONDS);
+  if (!Number.isFinite(cfg.wsPingSeconds) || cfg.wsPingSeconds < 1 || cfg.wsPingSeconds > 3600) {
+    throw new Error(`invalid wsPingSeconds: ${cfg.wsPingSeconds}`);
+  }
   if (env.CLAUDE_DECK_SESSION_TTL_SECONDS) cfg.sessionTtlSeconds = Number(env.CLAUDE_DECK_SESSION_TTL_SECONDS);
   if (!Number.isInteger(cfg.sessionTtlSeconds) || cfg.sessionTtlSeconds < 60) {
     throw new Error(`invalid sessionTtlSeconds: ${cfg.sessionTtlSeconds}`);

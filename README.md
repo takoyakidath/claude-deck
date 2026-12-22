@@ -112,9 +112,74 @@ tailnet の中のだれでもログイン画面までは来られます。自分
 - タグを付けた端末や、ほかの tailnet から共有された端末からのリクエストにはヘッダーが付かないので入れません
 - hooks の受け口（`/api/hook`）はトークンで守っているので、この制限の対象外です
 - 同じ PC の中で動くプログラムはヘッダーを偽造できます。これはほかの端末・ほかの人を締め出すためのもので、PC の中の防御ではありません
-- **未確認**：本物の Chromium と Playwright MCP での動き（この確認環境ではブラウザを入れられませんでした）、Ubuntu 24.04 での sandbox、iPhone でのブラウザ画面の操作感、実際の tailscale serve がこのヘッダーを付けること、付ける名前の形は手元で確かめていません。オンにして 403 になったら、サーバーのログに「refused: Tailscale login not in allowedTailscaleUsers」と出ます。いったん `[]` に戻せば元どおりです
+- **未確認**：実際の tailscale serve がこのヘッダーを付けること、付ける名前の形は手元で確かめていません。オンにして 403 になったら、サーバーのログに「refused: Tailscale login not in allowedTailscaleUsers」と出ます。いったん `[]` に戻せば元どおりです
 
 さらに固くするなら、Tailscale の管理画面のアクセス制御（ACL）で、この PC の 443 番ポートに自分の端末だけが届くようにしてください。これは claude-deck の外の設定です。
+
+## Cloudflare Tunnel で外から使う（Tailscale の代わり）
+
+Tailscale の代わりに Cloudflare Tunnel でつなぐこともできます。iPhone に何も入れずに Safari から開けて、PC 側から Cloudflare へ外向きにつなぐだけなのでルーターやファイアウォールの設定もいりません。
+
+**先に知っておくこと**
+- **インターネットに出ます。** Tailscale は自分の端末しか届きませんが、トンネルの URL はだれでも開けます。必ず Cloudflare Access（Cloudflare のログイン画面）を前に置き、自分のメールアドレスだけ通してください。claude-deck はシェルを動かせるので、Access 無しで公開してはいけません
+- そのため claude-deck 側でも、Access を通ったときに付くトークン（`Cf-Access-Jwt-Assertion`）を毎回確かめます。署名・アプリ（AUD）・期限・メールアドレスが合わないものは、ログイン画面も含めて 403 にします。Access の設定を間違えて外してしまっても、claude-deck の手前で止まります
+- **Cloudflare は中身を見られる位置にいます。** https は Cloudflare でいったん解かれ、トンネルでまた包まれます。ターミナルの文字は Cloudflare を通ります。Tailscale は端末どうしで暗号化されるので、ここは Tailscale の方が固いです
+- 自分のドメインが Cloudflare にある（ネームサーバーが Cloudflare）必要があります。Zero Trust は無料プランで使えます
+- Tailscale の `allowedTailscaleUsers` とは同時に使えません（起動時にエラー）。トンネルにするなら `[]` に戻してください
+
+**順番が大事です：Access を先に作り、トンネルの公開ホスト名を後に足します。** 逆にすると、少しの間パスワードだけで守られた状態が公開されます。
+
+1. **Access のアプリを作る**（Cloudflare の Zero Trust の画面）
+   - Access → Applications → Add an application → Self-hosted
+   - ドメインは使う名前（例 `deck.example.com`）、ポリシーは Allow、Include に「Emails」で自分のメールアドレスだけ
+   - ログイン方法は最初から入っている「One-time PIN」（メールに届く番号）で十分です
+   - 作ったアプリの「Application Audience (AUD) Tag」を控える。チーム名は Settings にある `<チーム名>.cloudflareaccess.com` の前の部分
+2. **claude-deck の設定**（`~/.config/claude-deck/config.json`）。AUD とチーム名は秘密ではありません
+
+   ```json
+   {
+     "cloudflareAccessTeam": "<チーム名>",
+     "cloudflareAccessAud": "<AUD Tag>",
+     "cloudflareAccessEmails": ["you@example.com"],
+     "allowedOrigins": ["https://deck.example.com"],
+     "secureCookie": "always",
+     "allowedTailscaleUsers": []
+   }
+   ```
+
+   `systemctl --user restart claude-deck` で起動し直すと、ログに「Cloudflare Access: … のトークンが無いリクエストは 403」と出ます。これで PC から `http://127.0.0.1:8787` を直接開いても 403 になります（PC からも `https://deck.example.com` を使ってください）
+3. **cloudflared を WSL に入れる**（Cloudflare の [パッケージのページ](https://pkg.cloudflare.com/index.html) の手順。違っていたらそちらに合わせてください）
+
+   ```bash
+   sudo mkdir -p --mode=0755 /usr/share/keyrings
+   curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+   echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' | sudo tee /etc/apt/sources.list.d/cloudflared.list
+   sudo apt-get update && sudo apt-get install cloudflared
+   ```
+4. **トンネルを作ってトークンを保存する**
+   - Zero Trust の Networks → Tunnels → Create a tunnel → Cloudflared。名前は `claude-deck` など
+   - 入れ方の画面に出るコマンド（`cloudflared service install eyJ…`）は**実行せず**、まるごとコピーして次に貼ります（トークンの部分だけが残ります）
+
+     ```bash
+     ./bin/claude-deck set-tunnel-token        # 貼っても画面には出ません。~/.config/claude-deck/cloudflared.env（権限 600）に保存
+     ./bin/claude-deck install-tunnel-service  # ~/.config/systemd/user/claude-deck-tunnel.service を書き出す
+     systemctl --user daemon-reload
+     systemctl --user enable --now claude-deck-tunnel
+     ```
+
+   - トークンを持っている人はだれでもこのトンネルを動かせます。リポジトリやチャットに貼らないでください。漏れたら Cloudflare の画面でトークンを作り直します
+5. **公開ホスト名を足す**：トンネルの Public Hostname に、1 で決めた名前（`deck.example.com`）、Service は `HTTP`、URL は `127.0.0.1:8787`
+6. **確かめる**
+   - iPhone の Safari で `https://deck.example.com` を開く → Cloudflare のメールの番号 → claude-deck のパスワードの順に出れば OK
+   - `./bin/claude-deck doctor` で `cloudflare-access` `cloudflared` `tunnel-token` `allowedOrigins` が OK
+   - 別のブラウザ（ログインしていない状態）で開くと、claude-deck ではなく Cloudflare のログイン画面が出ること
+7. **Tailscale をやめる場合**：Windows の PowerShell で `tailscale serve --https=443 off`。cloudflared は WSL の中から 127.0.0.1 につなぐので、tailscale serve のための `networkingMode=mirrored` も要らなくなります（外すと Windows の localhost に届かなくなり、少し固くなります）
+
+**使っていて起きること**
+- Access のログインには期限があります（アプリの Session Duration）。切れると、操作したときにページが読み込み直されて Cloudflare のログイン画面が出ます
+- Cloudflare は静かな接続や、Cloudflare 側の更新のときに WebSocket を切ります。claude-deck はサーバーから 25 秒ごとに確認を送り、切れたらつなぎ直します。スマホをロックや別のアプリから 15 秒以上たって戻したときも、ターミナルとブラウザ画面はつなぎ直します
+- プッシュ通知はそのまま使えます（通知はサーバーから Apple / Google へ送るので、トンネルを通りません）
+- **未確認**：本物の Cloudflare Access と cloudflared での動き（この確認環境では Cloudflare につなげないので、Access のトークンは手元で作った鍵で確かめています）、iPhone のホーム画面に追加したアプリで Access のログインがうまく出るか
 
 ## 常駐化（PC を再起動しても自動で戻す）
 
@@ -307,6 +372,10 @@ Claude が返事を終えたとき（入力待ち）と、承認を求めたと�
 | `allowedOrigins` | `CLAUDE_DECK_ALLOWED_ORIGINS`（カンマ区切り） | `[]` | 例 `["https://mypc.example-tailnet.ts.net"]` |
 | `secureCookie` | | `auto` | `auto` は X-Forwarded-Proto が https の時だけ Secure を付ける（`always` / `never` も可） |
 | `allowedTailscaleUsers` | `CLAUDE_DECK_ALLOWED_TAILSCALE_USERS`（カンマ区切り） | `[]`（オフ） | 入ってよい Tailscale のログイン名。上の「Tailscale のアカウントで絞る」 |
+| `cloudflareAccessTeam` | `CLAUDE_DECK_CF_ACCESS_TEAM` | `""`（オフ） | Cloudflare Access のチーム名。`cloudflareAccessAud` と両方入れると、Access のトークンが無いリクエストは 403。上の「Cloudflare Tunnel で外から使う」 |
+| `cloudflareAccessAud` | `CLAUDE_DECK_CF_ACCESS_AUD` | `""` | Access のアプリの AUD Tag |
+| `cloudflareAccessEmails` | `CLAUDE_DECK_CF_ACCESS_EMAILS`（カンマ区切り） | `[]` | 通すメールアドレス（Access のポリシーに加えて、claude-deck でも確かめる） |
+| `wsPingSeconds` | `CLAUDE_DECK_WS_PING_SECONDS` | `25` | WebSocket の生存確認の間隔。応えない接続は次の確認で切る |
 | `sessionTtlSeconds` | `CLAUDE_DECK_SESSION_TTL_SECONDS` | `604800`（7日） | ログインの有効期間（60 以上） |
 | `pollIntervalMs` | | `2000` | tmux の状態を見る間隔 |
 | `idlePollAfterSeconds` | | `120` | だれも見ていない状態がこの秒数続いたら、見る間隔を延ばす |
@@ -339,6 +408,7 @@ Claude が返事を終えたとき（入力待ち）と、承認を求めたと�
 - ログインの失敗が続くと最大 15 分待たせる
 - 「すべての端末からログアウト」で、発行済みのクッキーをまとめて無効にできる
 - 任意で、Tailscale のログイン名で入れる人を絞れる
+- Cloudflare Tunnel を使うときは、Cloudflare Access のトークン（署名・アプリ・期限・メール）を claude-deck でも確かめる。トンネルのトークンは権限 600 のファイルに置き、リポジトリには入れない
 - 状態を変える API と WebSocket は Origin を確認（よそのページからの操作を拒否）
 - hooks の受け口は別のトークンが必要
 - clone できる URL は https / ssh / `git@host:` / `owner/repo` だけ（`ext::` や `file://` などは拒否）。`git clone -- <url>` でオプションとして解釈されないようにしている
@@ -354,8 +424,8 @@ npm test     # build してから、本物の tmux と偽の claude で結合テ
 
 ## 確認できていること / できていないこと
 
-- 確認済み（Linux コンテナ、tmux、Node 22）：だれも見ていないときに tmux を見る間隔を延ばし、次に開いたときに最新の状態を取り直すこと、使用量の集計（同じメッセージの重複を数えないこと、5時間枠・期間・プロジェクト・モデルごと）、上限の通知（`StopFailure` の `rate_limit` を手で送って、1回だけ届くこと・「入力待ち」と二重にならないこと・普通に終わったターンで解除されること）、`doctor` の「Windows 側への届き方」の表示（WSL の /proc をまねたファイルで確認）、ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、承認・選択の画面からボタンにする選択肢の読み取り（画面の文字の見本で確認）、ブラウザの起動・止まったときの再起動・タブ一覧・画面の中継とタップ/スクロール/文字/キーの受け渡し・http/https 以外を開かないこと（本物の Chromium の代わりに、同じ DevTools の呼び出しに答える偽物で確認）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
-- **未確認**：本物の上限に当たったときに `StopFailure`（`rate_limit`）が届くか（公式ドキュメントに沿って書いていますが、手元では上限に当たっていません）、5時間枠の推定と本当のリセット時刻のずれ、リセットの通知が実際に届くか（時間がかかるので自動のテストでは見ていません）、使用量の画面・一覧の行・ターミナルの「⋯」メニューの iPhone での見た目、Windows / WSL2 での常駐化の手順、`wsl.conf` の守りの設定を入れた実機での動き、メモリ使用量やファンの音の変化、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、承認ボタンと一覧の並びの iPhone での見た目、本物の承認画面での読み取り、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き
+- 確認済み（Linux コンテナ、tmux、Node 22）：だれも見ていないときに tmux を見る間隔を延ばし、次に開いたときに最新の状態を取り直すこと、使用量の集計（同じメッセージの重複を数えないこと、5時間枠・期間・プロジェクト・モデルごと）、上限の通知（`StopFailure` の `rate_limit` を手で送って、1回だけ届くこと・「入力待ち」と二重にならないこと・普通に終わったターンで解除されること）、`doctor` の「Windows 側への届き方」の表示（WSL の /proc をまねたファイルで確認）、ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、承認・選択の画面からボタンにする選択肢の読み取り（画面の文字の見本で確認）、Cloudflare Access のトークンの確認（手元で作った鍵で、署名・鍵の取り違え・アプリ・発行元・期限・メールの各ずれが 403 になること、WebSocket も同じ）、WebSocket の生存確認（応えなくなった接続が切られること）、トンネルのトークンの保存（権限 600、画面に出さない）、ブラウザの起動・止まったときの再起動・タブ一覧・画面の中継とタップ/スクロール/文字/キーの受け渡し・http/https 以外を開かないこと（本物の Chromium の代わりに、同じ DevTools の呼び出しに答える偽物で確認）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
+- **未確認**：本物の上限に当たったときに `StopFailure`（`rate_limit`）が届くか（公式ドキュメントに沿って書いていますが、手元では上限に当たっていません）、5時間枠の推定と本当のリセット時刻のずれ、リセットの通知が実際に届くか（時間がかかるので自動のテストでは見ていません）、使用量の画面・一覧の行・ターミナルの「⋯」メニューの iPhone での見た目、Windows / WSL2 での常駐化の手順、`wsl.conf` の守りの設定を入れた実機での動き、メモリ使用量やファンの音の変化、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、承認ボタンと一覧の並びの iPhone での見た目、本物の承認画面での読み取り、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き、本物の Cloudflare Access と cloudflared を通した接続（Access のログイン、期限切れでの読み込み直し、iPhone のホーム画面のアプリでの動き）、スマホを戻したときのつなぎ直し
 
 ## ライセンス
 
