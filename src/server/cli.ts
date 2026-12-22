@@ -9,6 +9,7 @@ import { loadConfig } from "./config.ts";
 import { startServer } from "./server.ts";
 import { findChromium } from "./browser.ts";
 import { wslExposure } from "./wsl.ts";
+import { findDockerSocket } from "./docker.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)); // dist/
 const HOOK_MARK = "# claude-deck-hook";
@@ -349,6 +350,11 @@ function doctor(): number {
   }
   line(hooks, "hooks", hooks ? "入っています" : "未設定（claude-deck install-hooks）。無くても動きますが状態判定が推測になります");
   line(true, "listen", `${cfg.host}:${cfg.port}`);
+  if (cfg.dockerSocket === "off") console.log("-- docker: オフ（コンテナの画面は出しません）");
+  else {
+    const sock = findDockerSocket(cfg.dockerSocket);
+    console.log(`-- docker: ${sock ? `${sock}（コンテナの画面は見るだけ）` : "見つかりません（入れたら 🐳 が一覧に出ます）"}`);
+  }
   if (cfg.cloudflareAccessTeam) {
     line(true, "cloudflare-access", `https://${cfg.cloudflareAccessTeam}.cloudflareaccess.com のトークンが無いと 403`);
     const cf = which("bash", ["-lc", "command -v cloudflared"]);

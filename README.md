@@ -260,6 +260,106 @@ C: /mnt/c drvfs ro,metadata 0 0
 
 常駐化への影響：`register-task.ps1` は Windows 側から `wsl.exe` を呼ぶだけ、tailscale serve も Windows 側で動くので、上の設定を入れても止まりません（Windows から WSL への方向は変わらないため）。systemd とユーザーサービスにも関係しません。**未確認**：実機で `wsl --shutdown` 後に自動で戻るところまでは試していません。
 
+## Docker（コンテナ）
+
+Claude Code はもともとシェルのコマンドを打てるので、WSL に Docker を入れれば `docker` をそのまま使えます。MCP は要りません。claude-deck には、外からコンテナの様子を**見るだけ**の画面（一覧の 🐳）があります。起動・停止・削除は claude-deck の画面ではできず、Claude に頼むと claude-deck の承認ボタンが出ます。
+
+**Docker を自由に使える ＝ その PC の管理者とほぼ同じ**です。claude-deck は外から届くので、もし入られたら Docker 経由で WSL 全体を取られます。そのため **rootless Docker**（管理者権限なしで動く Docker）にしてください。入られても被害がこのユーザーの分にとどまります。Docker Desktop の WSL 連携は Windows 側の Docker を触る形になるので、claude-deck の WSL では使わないでください。
+
+### 1. rootless Docker を入れる
+
+1. Docker の公式手順（Install Docker Engine on Ubuntu）で Docker を入れ、`docker-ce-rootless-extras` と `uidmap` も入れる
+2. 管理者権限で動く方の Docker を止めて、rootless にする
+
+   ```bash
+   sudo systemctl disable --now docker.service docker.socket
+   sudo rm -f /var/run/docker.sock
+   dockerd-rootless-setuptool.sh install
+   systemctl --user enable --now docker
+   export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock
+   echo "export DOCKER_HOST=$DOCKER_HOST" >> ~/.bashrc
+   docker info | grep -i rootless   # rootless と出れば OK
+   ```
+
+   - ユーザーを `docker` グループに入れないでください（入れると管理者とほぼ同じになります）
+   - `sudo loginctl enable-linger "$USER"` は常駐化の手順で済んでいます。これで PC を起動し直しても Docker が戻ります
+3. `systemctl --user restart claude-deck` のあと、一覧に 🐳 が出ます（`./bin/claude-deck doctor` の `-- docker:` でも分かります）
+
+### 2. GPU（NVIDIA）を使う
+
+- Windows 側に NVIDIA の最新ドライバーを入れます。**WSL の中に Linux 用の NVIDIA ドライバーは入れないでください**（Windows のドライバーがそのまま使われます）
+- WSL に NVIDIA Container Toolkit を入れ（NVIDIA の Installing the NVIDIA Container Toolkit の手順）、rootless 用に設定します
+
+  ```bash
+  nvidia-ctk runtime configure --runtime=docker --config=$HOME/.config/docker/daemon.json
+  systemctl --user restart docker
+  sudo nvidia-ctk config --set nvidia-container-cli.no-cgroups --in-place
+  docker run --rm --gpus all ubuntu nvidia-smi   # GPU の名前が出れば OK
+  ```
+
+- **未確認**：rootless ＋ WSL2 ＋ GPU の組み合わせは、NVIDIA の資料でも別々にしか書かれていません。`nvidia-smi` が通らなかったら、出た文字をそのまま見せてください
+
+### 3. 置きっぱなしにするもの、ときどき動かすもの
+
+アプリごとにフォルダを作って `compose.yaml` を置き、`docker compose up -d` で動かします。
+
+```yaml
+# ボットなど、ずっと動かすもの：PC を起動し直しても戻る
+services:
+  bot:
+    build: .
+    env_file: .env          # トークンなどはここ。リポジトリには入れない
+    restart: unless-stopped
+```
+
+```yaml
+# 読み上げなど、使うときだけ GPU で動かすもの：止めたら止まったまま
+services:
+  tts:
+    image: <使うイメージ>
+    restart: "no"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+```
+
+使うときは Claude に「tts を起動して」と頼めば、`docker compose up -d` を承認ボタンつきで打ちます。終わったら `docker compose stop`。
+
+### 4. Claude に任せる範囲を決める
+
+見るだけのコマンドは確認なしで通し、それ以外（`run`・`compose up`・`stop`・`rm`・`build` など）は毎回 claude-deck に承認ボタンが出るようにします。`~/.claude/settings.json` の `permissions.allow` に足してください（ほかの設定は残したまま）。
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(docker ps:*)",
+      "Bash(docker logs:*)",
+      "Bash(docker inspect:*)",
+      "Bash(docker images:*)",
+      "Bash(docker stats --no-stream:*)",
+      "Bash(docker compose ps:*)",
+      "Bash(docker compose logs:*)",
+      "Bash(nvidia-smi:*)"
+    ]
+  }
+}
+```
+
+- ここに無い `docker` のコマンドは、Claude Code の初期設定どおり毎回確認が出ます。`"Bash(docker:*)"` のように広く許すのはやめてください
+- `--permission-mode bypassPermissions` などで確認を飛ばしていると、この区別は効きません
+- 「`-v /:/host` は禁止」のような細かい決まりは、この設定では確実には書けません。最後の守りは rootless です
+
+### 画面（🐳）でできること
+
+- コンテナの一覧（compose のプロジェクトごと、動作中が先）。状態、いつからか、イメージ、GPU を使うかどうか。開いている間は 10 秒ごとに更新
+- 押すとそのコンテナの直近 300 行のログ（色の記号は取り除いて表示）
+- claude-deck は Docker に「見る」問い合わせ（GET）しか送りません。使わないなら設定の `dockerSocket` を `"off"` に
+
 ## 使い方
 
 - **一覧**：カードを押すと開きます。セッションがあればそのまま接続、無ければ「続きから / 新しく始める」を選べます。上の欄で名前を絞り込み、「入力待ち」「作業中」などで状態ごとに絞れます。承認待ち、入力待ちのプロジェクトは、並べ方に関係なく一番上に出ます
@@ -375,6 +475,7 @@ Claude が返事を終えたとき（入力待ち）と、承認を求めたと�
 | `cloudflareAccessTeam` | `CLAUDE_DECK_CF_ACCESS_TEAM` | `""`（オフ） | Cloudflare Access のチーム名。`cloudflareAccessAud` と両方入れると、Access のトークンが無いリクエストは 403。上の「Cloudflare Tunnel で外から使う」 |
 | `cloudflareAccessAud` | `CLAUDE_DECK_CF_ACCESS_AUD` | `""` | Access のアプリの AUD Tag |
 | `cloudflareAccessEmails` | `CLAUDE_DECK_CF_ACCESS_EMAILS`（カンマ区切り） | `[]` | 通すメールアドレス（Access のポリシーに加えて、claude-deck でも確かめる） |
+| `dockerSocket` | `CLAUDE_DECK_DOCKER_SOCKET` | `auto` | コンテナの画面が見る Docker。`auto` は `DOCKER_HOST`、rootless の `/run/user/<uid>/docker.sock`、`/var/run/docker.sock` の順。`off` で画面を出さない |
 | `wsPingSeconds` | `CLAUDE_DECK_WS_PING_SECONDS` | `25` | WebSocket の生存確認の間隔。応えない接続は次の確認で切る |
 | `sessionTtlSeconds` | `CLAUDE_DECK_SESSION_TTL_SECONDS` | `604800`（7日） | ログインの有効期間（60 以上） |
 | `pollIntervalMs` | | `2000` | tmux の状態を見る間隔 |
@@ -424,8 +525,8 @@ npm test     # build してから、本物の tmux と偽の claude で結合テ
 
 ## 確認できていること / できていないこと
 
-- 確認済み（Linux コンテナ、tmux、Node 22）：だれも見ていないときに tmux を見る間隔を延ばし、次に開いたときに最新の状態を取り直すこと、使用量の集計（同じメッセージの重複を数えないこと、5時間枠・期間・プロジェクト・モデルごと）、上限の通知（`StopFailure` の `rate_limit` を手で送って、1回だけ届くこと・「入力待ち」と二重にならないこと・普通に終わったターンで解除されること）、`doctor` の「Windows 側への届き方」の表示（WSL の /proc をまねたファイルで確認）、ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、承認・選択の画面からボタンにする選択肢の読み取り（画面の文字の見本で確認）、Cloudflare Access のトークンの確認（手元で作った鍵で、署名・鍵の取り違え・アプリ・発行元・期限・メールの各ずれが 403 になること、WebSocket も同じ）、WebSocket の生存確認（応えなくなった接続が切られること）、トンネルのトークンの保存（権限 600、画面に出さない）、ブラウザの起動・止まったときの再起動・タブ一覧・画面の中継とタップ/スクロール/文字/キーの受け渡し・http/https 以外を開かないこと（本物の Chromium の代わりに、同じ DevTools の呼び出しに答える偽物で確認）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
-- **未確認**：本物の上限に当たったときに `StopFailure`（`rate_limit`）が届くか（公式ドキュメントに沿って書いていますが、手元では上限に当たっていません）、5時間枠の推定と本当のリセット時刻のずれ、リセットの通知が実際に届くか（時間がかかるので自動のテストでは見ていません）、使用量の画面・一覧の行・ターミナルの「⋯」メニューの iPhone での見た目、Windows / WSL2 での常駐化の手順、`wsl.conf` の守りの設定を入れた実機での動き、メモリ使用量やファンの音の変化、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、承認ボタンと一覧の並びの iPhone での見た目、本物の承認画面での読み取り、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き、本物の Cloudflare Access と cloudflared を通した接続（Access のログイン、期限切れでの読み込み直し、iPhone のホーム画面のアプリでの動き）、スマホを戻したときのつなぎ直し
+- 確認済み（Linux コンテナ、tmux、Node 22）：だれも見ていないときに tmux を見る間隔を延ばし、次に開いたときに最新の状態を取り直すこと、使用量の集計（同じメッセージの重複を数えないこと、5時間枠・期間・プロジェクト・モデルごと）、上限の通知（`StopFailure` の `rate_limit` を手で送って、1回だけ届くこと・「入力待ち」と二重にならないこと・普通に終わったターンで解除されること）、`doctor` の「Windows 側への届き方」の表示（WSL の /proc をまねたファイルで確認）、ログイン、短いパスワードの拒否、すべての端末からのログアウト（古いクッキーとターミナルが切れる）、`Tailscale-User-Login` ヘッダーによる絞り込み（ヘッダーを手で付けたリクエストで確認）、Origin チェック、プロジェクト作成、tmux 起動と接続、WebSocket 経由の入出力とリサイズ、入力欄からの送信（日本語）、hooks による状態更新、終了と `--continue` での再開、hooks のインストール/削除、Skill の一覧（個人・プロジェクト・古い形のコマンドと優先順位、隠す設定）、承認・選択の画面からボタンにする選択肢の読み取り（画面の文字の見本で確認）、Cloudflare Access のトークンの確認（手元で作った鍵で、署名・鍵の取り違え・アプリ・発行元・期限・メールの各ずれが 403 になること、WebSocket も同じ）、WebSocket の生存確認（応えなくなった接続が切られること）、トンネルのトークンの保存（権限 600、画面に出さない）、コンテナの画面（偽の Docker で、一覧・compose の名前・GPU の有無・ログの取り出しと色の記号の除去・おかしな ID の拒否・GET しか送らないこと）、ブラウザの起動・止まったときの再起動・タブ一覧・画面の中継とタップ/スクロール/文字/キーの受け渡し・http/https 以外を開かないこと（本物の Chromium の代わりに、同じ DevTools の呼び出しに答える偽物で確認）、プッシュ通知の送信（手元の https サーバーを配信サーバー役にして、暗号化された中身を復号して確認。見ている間は送らない、承認待ちは1回だけ、無効になった登録の削除）
+- **未確認**：本物の上限に当たったときに `StopFailure`（`rate_limit`）が届くか（公式ドキュメントに沿って書いていますが、手元では上限に当たっていません）、5時間枠の推定と本当のリセット時刻のずれ、リセットの通知が実際に届くか（時間がかかるので自動のテストでは見ていません）、使用量の画面・一覧の行・ターミナルの「⋯」メニューの iPhone での見た目、Windows / WSL2 での常駐化の手順、`wsl.conf` の守りの設定を入れた実機での動き、メモリ使用量やファンの音の変化、Tailscale serve 越しの接続（Origin・Host の扱いと、`Tailscale-User-Login` ヘッダーが付くかどうかを含む）、iPhone Safari での見た目と操作（日本語入力、キーボード表示時のレイアウト）、Skill の一覧が本物の Claude Code の `/` の一覧と食い違わないか、Skill シートの iPhone での見た目、承認ボタンと一覧の並びの iPhone での見た目、本物の承認画面での読み取り、本物の Claude Code の hooks のイベント（公式ドキュメントに沿って書いていますが、手元のバージョンでは未確認）、実際の git clone、本物の配信サーバー（Apple / Google）経由の通知と、iPhone での登録・表示・タップで開く動き、本物の Cloudflare Access と cloudflared を通した接続（Access のログイン、期限切れでの読み込み直し、iPhone のホーム画面のアプリでの動き）、スマホを戻したときのつなぎ直し、本物の Docker（rootless）と GPU で動くこと、コンテナの画面の iPhone での見た目
 
 ## ライセンス
 

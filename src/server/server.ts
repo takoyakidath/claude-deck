@@ -31,6 +31,7 @@ import { listSkills } from "./skills.ts";
 import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { AccessVerifier } from "./access.ts";
+import { DockerError, DockerView, findDockerSocket } from "./docker.ts";
 import { StateStore, needsAttention, type HookEvent } from "./state.ts";
 import { Tmux, sessionNameFor } from "./tmux.ts";
 
@@ -261,6 +262,10 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     return true;
   }
 
+  function dockerSocket(): string | null {
+    return cfg.dockerSocket === "off" ? null : findDockerSocket(cfg.dockerSocket);
+  }
+
   function requestHost(req: http.IncomingMessage): string | undefined {
     const xf = req.headers["x-forwarded-host"];
     return (Array.isArray(xf) ? xf[0] : xf) ?? req.headers.host;
@@ -488,7 +493,13 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     }
 
     if (p === "/api/me" && method === "GET") {
-      return send(res, 200, { ok: true, defaultOwner: cfg.defaultOwner, defaultHost: cfg.defaultHost, ghqRoot: cfg.ghqRoot });
+      return send(res, 200, {
+        ok: true,
+        defaultOwner: cfg.defaultOwner,
+        defaultHost: cfg.defaultHost,
+        ghqRoot: cfg.ghqRoot,
+        docker: dockerSocket() !== null,
+      });
     }
 
     // ---- Web Push ----
@@ -545,6 +556,29 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
       if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
       return send(res, 200, { project: projectView(proj), hasHistory: hasClaudeHistory(proj.path) });
+    }
+
+    // ---- Docker (read only) ----
+    if (p === "/api/docker" && method === "GET") {
+      const sock = dockerSocket();
+      if (!sock) return send(res, 200, { available: false, containers: [] });
+      try {
+        return send(res, 200, { available: true, containers: await new DockerView(sock).list() });
+      } catch (e) {
+        if (e instanceof DockerError) return send(res, 200, { available: true, error: e.message, containers: [] });
+        throw e;
+      }
+    }
+    if (p === "/api/docker/logs" && method === "GET") {
+      const sock = dockerSocket();
+      if (!sock) return send(res, 409, { error: "Docker が見つかりません" });
+      try {
+        const text = await new DockerView(sock).logs(url.searchParams.get("id") ?? "", Number(url.searchParams.get("tail") ?? 200));
+        return send(res, 200, { text });
+      } catch (e) {
+        if (e instanceof DockerError) throw new UserError(e.message);
+        throw e;
+      }
     }
 
     if (p === "/api/browser" && method === "GET") {

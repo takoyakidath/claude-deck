@@ -119,7 +119,7 @@ syncViewport();
 
 // ---------- global project poll (drives the list, badges and in-page notices) ----------
 let projects: ProjectView[] = [];
-let me: { defaultOwner: string; defaultHost: string; ghqRoot: string } | null = null;
+let me: { defaultOwner: string; defaultHost: string; ghqRoot: string; docker?: boolean } | null = null;
 let currentSession: string | null = null;
 const listeners = new Set<() => void>();
 let pollTimer: number | undefined;
@@ -378,6 +378,7 @@ function showList(): void {
       {},
       h("h1", {}, "claude-deck"),
       h("button", { class: "icon", title: "使用量", onclick: () => void showUsage() }, "📊"),
+      me?.docker ? h("button", { class: "icon", title: "コンテナ", onclick: () => void showDocker() }, "🐳") : null,
       h("button", { class: "icon", title: "ブラウザ", onclick: () => (location.hash = "#/browser") }, "🌐"),
       h("button", { class: "icon", title: "通知", onclick: () => void showPushSheet() }, "🔔"),
       h("button", { class: "icon", title: "ログイン", onclick: () => showAccountSheet() }, "🔑"),
@@ -1089,6 +1090,122 @@ function usageBlockCard(r: UsageReport): HTMLElement {
     h("div", { class: "usage-time-labels muted small" }, h("span", {}, `${hhmm(b.start)} 開始`), h("span", {}, `最後 ${hhmm(b.lastAt)}`), h("span", {}, `${hhmm(b.end)} リセット`)),
     h("div", { class: "usage-tiles" }, tile("入力", b.input), tile("出力", b.output), tile("キャッシュ作成", b.cacheCreate), tile("キャッシュ読み", b.cacheRead)),
   );
+}
+
+// ---------- Docker containers (look only) ----------
+interface ContainerView {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  created: number;
+  project: string | null;
+  service: string | null;
+  gpu: boolean;
+}
+const CONTAINER_STATE: Record<string, string> = {
+  running: "動作中",
+  restarting: "再起動中",
+  paused: "一時停止",
+  exited: "停止",
+  created: "未起動",
+  dead: "異常停止",
+  removing: "削除中",
+};
+
+async function showDocker(): Promise<void> {
+  const body = h("div", { class: "docker" }, h("p", { class: "muted" }, "読み込み中…"));
+  const s = sheet("コンテナ", body);
+  let logsOf: ContainerView | null = null;
+  let timer: number | undefined;
+  const open = () => document.body.contains(s.el);
+
+  function row(c: ContainerView): HTMLElement {
+    const cls = c.state === "running" ? "s-running" : c.state === "restarting" || c.state === "dead" ? "s-bad" : "";
+    return h(
+      "button",
+      { class: "card", onclick: () => void showLogs(c) },
+      h("div", { class: "row" }, h("span", { class: "name" }, c.service ?? c.name), h("span", { class: `badge ${cls}` }, CONTAINER_STATE[c.state] ?? c.state)),
+      h("div", { class: "meta" }, h("span", {}, c.image), h("span", {}, c.gpu ? `GPU・${c.status}` : c.status)),
+    );
+  }
+
+  async function load(): Promise<void> {
+    if (!open() || logsOf) return;
+    let r: { available: boolean; error?: string; containers: ContainerView[] };
+    try {
+      r = await api("/api/docker");
+    } catch (e) {
+      s.close();
+      handleError(e);
+      return;
+    }
+    if (!open() || logsOf) return;
+    if (!r.available) {
+      body.replaceChildren(h("p", { class: "empty" }, "Docker が見つかりません。README の「Docker（コンテナ）」を見てください。"));
+      return;
+    }
+    if (r.error) {
+      body.replaceChildren(h("p", { class: "empty" }, r.error));
+      return;
+    }
+    if (r.containers.length === 0) {
+      body.replaceChildren(h("p", { class: "empty" }, "コンテナはありません。"));
+      return;
+    }
+    // Group by compose project; running ones first inside each group.
+    const groups = new Map<string, ContainerView[]>();
+    for (const c of r.containers) {
+      const k = c.project ?? "";
+      groups.set(k, [...(groups.get(k) ?? []), c]);
+    }
+    const order = (c: ContainerView) => (c.state === "running" ? 0 : c.state === "restarting" ? 1 : 2);
+    const keys = [...groups.keys()].sort((a, b) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
+    const running = r.containers.filter((c) => c.state === "running").length;
+    body.replaceChildren(
+      h("p", { class: "muted small" }, `動作中 ${running} / 全部 ${r.containers.length}。見るだけの画面です。起動や停止は Claude に頼んでください。`),
+      ...keys.flatMap((k) => [
+        h("h3", {}, k || "compose 以外"),
+        ...groups
+          .get(k)!
+          .sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name))
+          .map(row),
+      ]),
+    );
+  }
+
+  async function showLogs(c: ContainerView): Promise<void> {
+    logsOf = c;
+    const pre = h("pre", { class: "logs" }, "読み込み中…");
+    const reload = async () => {
+      try {
+        const r = await api<{ text: string }>(`/api/docker/logs?id=${encodeURIComponent(c.id)}&tail=300`);
+        pre.textContent = r.text.trim() || "（出力はまだありません）";
+        pre.scrollTop = pre.scrollHeight;
+      } catch (e) {
+        pre.textContent = (e as Error).message;
+      }
+    };
+    body.replaceChildren(
+      h(
+        "div",
+        { class: "logs-head" },
+        h("button", { class: "sub", onclick: () => ((logsOf = null), void load()) }, "← 一覧"),
+        h("span", { class: "name" }, c.service ?? c.name),
+        h("button", { class: "sub", onclick: () => void reload() }, "更新"),
+      ),
+      pre,
+    );
+    await reload();
+  }
+
+  await load();
+  // Refresh the list while the sheet is open and on screen.
+  timer = window.setInterval(() => {
+    if (!open()) return clearInterval(timer);
+    if (document.visibilityState === "visible") void load();
+  }, 10_000);
 }
 
 async function showUsage(): Promise<void> {

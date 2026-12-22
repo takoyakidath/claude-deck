@@ -795,3 +795,43 @@ header .spacer {
   margin: 8px 0 0;
   font-size: 14px;
 }
+
+/* ---- containers (look only) ---- */
+.docker {
+  display: grid;
+  gap: 8px;
+}
+.docker h3 {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.badge.s-running {
+  background: rgba(95, 179, 122, 0.18);
+  color: var(--ok);
+}
+.badge.s-bad {
+  background: rgba(224, 108, 108, 0.2);
+  color: var(--perm);
+}
+.logs-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.logs-head .name {
+  flex: 1;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.logs {
+  margin: 0;
+  max-height: 60dvh;
+  overflow: auto;
+  font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  padding: 8px;
+  border-radius: 8px;
+}
