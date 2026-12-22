@@ -393,7 +393,9 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     const host = requestHost(req) ?? "";
     res.writeHead(200, {
       "Content-Type": STATIC_TYPES[path.extname(file)] ?? "application/octet-stream",
-      "Cache-Control": rel === "index.html" || rel === "sw.js" ? "no-cache" : "public, max-age=300",
+      // Versioned files (app.js?v=<hash>) never change, so the browser may keep them; everything else is
+      // checked every time. "private" keeps proxies such as Cloudflare from holding a copy.
+      "Cache-Control": /[?&]v=[0-9a-f]{12}(&|$)/.test(req.url ?? "") ? "private, max-age=31536000, immutable" : "no-cache, private",
       "Content-Security-Policy": `default-src 'self'; connect-src 'self' ws://${host} wss://${host}; img-src 'self' data:; style-src 'self' 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
       "X-Frame-Options": "DENY",
       "X-Content-Type-Options": "nosniff",
