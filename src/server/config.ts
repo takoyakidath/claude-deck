@@ -40,6 +40,11 @@ export interface Config {
   cloudflareAccessAud: string;
   /** Optional: Access logins (email) allowed in, on top of the Access policy. Empty means any the policy lets through. */
   cloudflareAccessEmails: string[];
+  /**
+   * Docker socket for the read-only containers screen: "auto" (DOCKER_HOST, rootless Docker's, then
+   * /var/run/docker.sock), "off", or a path. claude-deck only reads from it.
+   */
+  dockerSocket: string;
   /** Seconds between WebSocket pings (keepalive through proxies, and cutting off dead clients). */
   wsPingSeconds: number;
   /** Seconds a login stays valid. */
@@ -120,6 +125,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     cloudflareAccessAud: "",
     cloudflareAccessEmails: [],
     wsPingSeconds: 25,
+    dockerSocket: "auto",
     sessionTtlSeconds: 7 * 24 * 3600,
     pollIntervalMs: 2000,
     idlePollAfterSeconds: 120,
@@ -173,6 +179,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (cfg.cloudflareAccessTeam && cfg.allowedTailscaleUsers.length > 0) {
     throw new Error("allowedTailscaleUsers と Cloudflare Access は同時に使えません。どちらか一方にしてください");
   }
+  if (env.CLAUDE_DECK_DOCKER_SOCKET !== undefined) cfg.dockerSocket = env.CLAUDE_DECK_DOCKER_SOCKET;
+  cfg.dockerSocket = String(cfg.dockerSocket ?? "auto").trim() || "auto";
+  if (cfg.dockerSocket !== "auto" && cfg.dockerSocket !== "off") cfg.dockerSocket = path.resolve(expandHome(cfg.dockerSocket));
   if (env.CLAUDE_DECK_WS_PING_SECONDS) cfg.wsPingSeconds = Number(env.CLAUDE_DECK_WS_PING_SECONDS);
   if (!Number.isFinite(cfg.wsPingSeconds) || cfg.wsPingSeconds < 1 || cfg.wsPingSeconds > 3600) {
     throw new Error(`invalid wsPingSeconds: ${cfg.wsPingSeconds}`);
