@@ -191,3 +191,8 @@ test("app.js and app.css are linked with a content hash, so phones and Cloudflar
   assert.match(plain.headers.get("cache-control"), /no-cache, private/);
 });
 
+test("the manifest link sends cookies, so Cloudflare Access does not bounce it to its login page", async () => {
+  const html = await (await fetch(base + "/")).text();
+  assert.match(html, /<link rel="manifest" href="\/manifest\.webmanifest" crossorigin="use-credentials" \/>/);
+});
+
