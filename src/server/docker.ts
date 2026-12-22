@@ -62,7 +62,18 @@ export class DockerView {
         res.on("error", reject);
       });
       req.setTimeout(this.timeoutMs, () => req.destroy(new DockerError("Docker が応答しません")));
-      req.on("error", (e) => reject(e instanceof DockerError ? e : new DockerError(`Docker につながりません: ${e.message}`)));
+      req.on("error", (e: NodeJS.ErrnoException) => {
+        if (e instanceof DockerError) return reject(e);
+        if (e.code === "EACCES") {
+          // Usually the user was added to the docker group after claude-deck's service manager started.
+          return reject(
+            new DockerError(
+              "claude-deck に Docker を読む権限がありません。docker グループに入れたあと一度も WSL を起動し直していなければ、Windows で wsl --shutdown してから開き直してください",
+            ),
+          );
+        }
+        reject(new DockerError(`Docker につながりません: ${e.message}`));
+      });
       req.end();
     });
   }

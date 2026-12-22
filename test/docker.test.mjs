@@ -174,3 +174,20 @@ test("doctor says whether a Docker socket was found", async () => {
   const off = spawnSync(process.execPath, [cli, "doctor"], { env: { ...env, CLAUDE_DECK_DOCKER_SOCKET: "off" }, encoding: "utf8" });
   assert.match(off.stdout, /-- docker: オフ/);
 });
+
+test("app.js and app.css are linked with a content hash, so phones and Cloudflare never keep an old build", async () => {
+  const page = await fetch(base + "/");
+  assert.match(page.headers.get("cache-control"), /no-cache/);
+  const html = await page.text();
+  const js = html.match(/src="(\/app\.js\?v=[0-9a-f]{12})"/)?.[1];
+  const css = html.match(/href="(\/app\.css\?v=[0-9a-f]{12})"/)?.[1];
+  assert.ok(js && css, html);
+  for (const u of [js, css]) {
+    const r = await fetch(base + u);
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("cache-control"), /private, max-age=31536000, immutable/);
+  }
+  const plain = await fetch(base + "/app.js");
+  assert.match(plain.headers.get("cache-control"), /no-cache, private/);
+});
+
