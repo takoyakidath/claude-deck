@@ -133,3 +133,44 @@ export function listSkills(projectPath: string, configDir = claudeConfigDir()): 
 function rank(s: SkillInfo): number {
   return (s.source === "personal" ? 2 : 0) + (s.kind === "skill" ? 1 : 0);
 }
+
+/**
+ * Whether OpenAI's Codex plugin for Claude Code (codex@openai-codex) is installed, so the phone
+ * can offer its /codex: commands. Read-only, best effort: Claude Code keeps installed plugins in
+ * <config dir>/plugins/installed_plugins.json ({ plugins: { "name@marketplace": … } }) and lets
+ * settings.json turn one off with enabledPlugins["name@marketplace"] = false.
+ *   "installed"  listed and not turned off
+ *   "disabled"   listed but turned off in settings.json
+ *   "missing"    not listed (or no plugin file at all)
+ *   "unknown"    the plugin file exists but could not be read
+ */
+export type CodexPluginState = "installed" | "disabled" | "missing" | "unknown";
+
+export function codexPluginState(configDir = claudeConfigDir()): CodexPluginState {
+  const file = path.join(configDir, "plugins", "installed_plugins.json");
+  if (!fs.existsSync(file)) return "missing";
+  let installed: unknown;
+  try {
+    installed = readJsonFile(file);
+  } catch {
+    return "unknown";
+  }
+  const plugins = (installed as { plugins?: unknown } | null)?.plugins;
+  if (!plugins || typeof plugins !== "object") return "unknown";
+  const key = Object.keys(plugins).find((k) => /^codex@/.test(k));
+  if (!key) return "missing";
+  try {
+    const settings = path.join(configDir, "settings.json");
+    const enabled = fs.existsSync(settings) ? (readJsonFile(settings) as { enabledPlugins?: Record<string, unknown> } | null)?.enabledPlugins : undefined;
+    if (enabled && enabled[key] === false) return "disabled";
+  } catch {
+    // A broken settings.json does not hide the buttons; Claude Code itself will complain about it.
+  }
+  return "installed";
+}
+
+/** Reads a small JSON file whole; throws if it is missing, too big or not JSON. */
+function readJsonFile(file: string): unknown {
+  if (fs.statSync(file).size > 4 * 1024 * 1024) throw new Error("too big");
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
