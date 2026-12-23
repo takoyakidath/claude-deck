@@ -16,6 +16,8 @@ export interface Config {
   tmuxSocket: string;
   /** Command typed into a new session's shell to start Claude Code. */
   claudeCommand: string;
+  /** Command for OpenAI Codex CLI sessions; "続きから" adds `resume --last`. */
+  codexCommand: string;
   /** Directory for auth.json, hook-token and state.json. */
   dataDir: string;
   /** Allow binding to a non-loopback address. Off by default. */
@@ -116,6 +118,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     defaultOwner: os.userInfo().username,
     tmuxSocket: "claude-deck",
     claudeCommand: "claude",
+    codexCommand: "codex",
     dataDir,
     allowRemoteBind: false,
     secureCookie: "auto",
@@ -148,6 +151,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (env.CLAUDE_DECK_DEFAULT_OWNER) cfg.defaultOwner = env.CLAUDE_DECK_DEFAULT_OWNER;
   if (env.CLAUDE_DECK_TMUX_SOCKET) cfg.tmuxSocket = env.CLAUDE_DECK_TMUX_SOCKET;
   if (env.CLAUDE_DECK_CLAUDE_COMMAND) cfg.claudeCommand = env.CLAUDE_DECK_CLAUDE_COMMAND;
+  if (env.CLAUDE_DECK_CODEX_COMMAND) cfg.codexCommand = env.CLAUDE_DECK_CODEX_COMMAND;
   const remote = envBool(env.CLAUDE_DECK_ALLOW_REMOTE_BIND);
   if (remote !== undefined) cfg.allowRemoteBind = remote;
   if (env.CLAUDE_DECK_ALLOWED_ORIGINS) {

@@ -333,6 +333,9 @@ function doctor(): number {
   line(!!tmux, "tmux", tmux ?? "見つかりません（sudo apt install tmux）");
   const claude = which("bash", ["-lc", `command -v ${cfg.claudeCommand.split(" ")[0]}`]);
   line(!!claude, "claude", claude ?? "ログインシェルの PATH に見つかりません");
+  // Codex is optional: report it, but its absence is not a failure.
+  const codex = which("bash", ["-lc", `command -v ${cfg.codexCommand.split(" ")[0]}`]);
+  console.log(`${codex ? "OK " : "-- "} codex: ${codex ?? "入っていません（任意。Codex でも開きたいときだけ）"}`);
   line(fs.existsSync(cfg.ghqRoot), "ghqRoot", cfg.ghqRoot);
   const paths = authPaths(cfg.dataDir);
   try {

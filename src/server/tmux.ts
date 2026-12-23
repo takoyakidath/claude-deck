@@ -166,7 +166,7 @@ export function isShell(cmd: string): boolean {
   return SHELLS.has(cmd) || SHELLS.has(path.basename(cmd));
 }
 
-/** True if any descendant of pid looks like Claude Code (Linux /proc only). */
+/** True if any descendant of pid looks like Claude Code or Codex (Linux /proc only). */
 export function claudeRunningUnder(pid: number): boolean | null {
   if (!fs.existsSync("/proc")) return null;
   const stack = [pid];
@@ -204,9 +204,11 @@ function childrenOf(pid: number): number[] {
 function looksLikeClaude(pid: number): boolean {
   try {
     const comm = fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim();
-    if (comm === "claude") return true;
+    if (comm === "claude" || comm === "codex") return true;
     const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
-    return argv.slice(0, 2).some((a) => /(^|\/)claude(\.js|\.exe)?$/.test(a) || /@anthropic-ai\/claude-code/.test(a));
+    return argv
+      .slice(0, 2)
+      .some((a) => /(^|\/)(claude|codex)(\.js|\.exe)?$/.test(a) || /@anthropic-ai\/claude-code|@openai\/codex/.test(a));
   } catch {
     return false;
   }

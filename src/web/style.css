@@ -835,3 +835,30 @@ header .spacer {
   padding: 8px;
   border-radius: 8px;
 }
+
+/* ---- Claude / Codex choice ---- */
+.seg {
+  display: flex;
+  margin: 12px 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.seg-btn {
+  flex: 1;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+.seg-btn.on {
+  background: var(--accent);
+  color: #fff;
+}
+.badge.agent {
+  background: #1f3a2e;
+  color: #8fd4ad;
+}
+.badge.agent.hidden,
+.composer .sub.hidden {
+  display: none;
+}

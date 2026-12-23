@@ -43,6 +43,8 @@ const env = {
   CLAUDE_DECK_GHQ_ROOT: ghq,
   CLAUDE_DECK_TMUX_SOCKET: socket,
   CLAUDE_DECK_CLAUDE_COMMAND: fakeClaude,
+  // Same fake under another name: the start line shows which agent and arguments were used.
+  CLAUDE_DECK_CODEX_COMMAND: `${fakeClaude} CODEX`,
   CLAUDE_DECK_PORT: "0",
   CLAUDE_DECK_DEFAULT_OWNER: "tester",
   CLAUDE_CONFIG_DIR: claudeDir,
@@ -274,6 +276,24 @@ test("kill needs confirmation, then removes the session; reopen uses --continue"
     return /FAKE CLAUDE READY args=--continue/.test(h.data) ? h : null;
   }, "claude --continue");
   assert.ok(hist);
+});
+
+test("a project can be started with Codex, and remembers it", async () => {
+  const kill = () => req(`/api/sessions/${project.session}`, { method: "DELETE", body: { confirm: project.session } });
+  assert.equal((await kill()).status, 200);
+  assert.equal((await req("/api/sessions", { method: "POST", body: { project: project.id, mode: "new", agent: "codex" } })).status, 200);
+  await waitFor(async () => /FAKE CLAUDE READY args=CODEX\s*$/m.test((await req(`/api/sessions/${project.session}/history?lines=50`)).data), "codex start");
+  assert.equal((await req("/api/projects")).data.projects.find((x) => x.id === project.id).agent, "codex");
+
+  assert.equal((await kill()).status, 200);
+  assert.equal((await req("/api/sessions", { method: "POST", body: { project: project.id, mode: "continue", agent: "codex" } })).status, 200);
+  await waitFor(async () => /FAKE CLAUDE READY args=CODEX resume --last/.test((await req(`/api/sessions/${project.session}/history?lines=50`)).data), "codex resume --last");
+
+  // back to Claude Code; an unknown agent name counts as Claude
+  assert.equal((await kill()).status, 200);
+  assert.equal((await req("/api/sessions", { method: "POST", body: { project: project.id, mode: "continue", agent: "other" } })).status, 200);
+  await waitFor(async () => /FAKE CLAUDE READY args=--continue/.test((await req(`/api/sessions/${project.session}/history?lines=50`)).data), "claude --continue");
+  assert.equal((await req("/api/projects")).data.projects.find((x) => x.id === project.id).agent, "claude");
 });
 
 test("Claude exiting leaves a shell and shows as stopped", async () => {
