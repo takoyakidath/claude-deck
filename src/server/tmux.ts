@@ -100,8 +100,28 @@ export class Tmux {
    * lines > 0 goes back in history; scrolling back to the bottom leaves copy mode (-e).
    * Returns whether the pane is still scrolled back.
    */
+  private wheelRest = new Map<string, number>();
+
   async scroll(name: string, lines: number): Promise<boolean> {
     const t = `=${name}:`;
+    // A full-screen program (Claude Code with "tui": "fullscreen") draws on the alternate screen,
+    // which tmux keeps no history of, and scrolls its own view with the mouse wheel. Send it
+    // wheel events instead of entering copy mode, which would only show an empty history.
+    const info = (await this.run(["display-message", "-p", "-t", t, "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{pane_width} #{pane_height} #{pane_in_mode}"]))
+      .trim()
+      .split(" ")
+      .map(Number);
+    const [alt, mouse, sgr, width, height, inMode] = info;
+    if (alt === 1 && mouse === 1 && sgr === 1 && inMode !== 1) {
+      // One wheel step scrolls about 3 lines in most programs; keep the rest for the next drag.
+      const total = (this.wheelRest.get(name) ?? 0) + lines;
+      const steps = Math.trunc(total / LINES_PER_WHEEL);
+      this.wheelRest.set(name, total - steps * LINES_PER_WHEEL);
+      if (steps === 0) return false;
+      const event = `\x1b[<${steps > 0 ? 64 : 65};${Math.max(1, Math.floor(width / 2))};${Math.max(1, Math.floor(height / 2))}M`;
+      await this.run(["send-keys", "-t", t, "-l", event.repeat(Math.min(40, Math.abs(steps)))]);
+      return false;
+    }
     const n = String(Math.min(10_000, Math.abs(Math.trunc(lines))));
     if (lines > 0) {
       await this.run(["copy-mode", "-e", "-t", t]);
@@ -165,6 +185,8 @@ const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh
 export function isShell(cmd: string): boolean {
   return SHELLS.has(cmd) || SHELLS.has(path.basename(cmd));
 }
+
+const LINES_PER_WHEEL = 3;
 
 /** True if any descendant of pid looks like Claude Code or Codex (Linux /proc only). */
 export function claudeRunningUnder(pid: number): boolean | null {
