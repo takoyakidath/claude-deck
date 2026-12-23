@@ -958,10 +958,60 @@ interface SkillView {
   kind: "skill" | "command";
 }
 
+type CodexPluginState = "installed" | "disabled" | "missing" | "unknown";
+
+/**
+ * Buttons for OpenAI's Codex plugin for Claude Code (/codex:…). Like a Skill, a button only puts
+ * the command in the composer; sending stays with the user. "--background" keeps Claude Code free
+ * while Codex works; /codex:status and /codex:result pick the job up later.
+ */
+const CODEX_COMMANDS: { label: string; text: string; hint: string }[] = [
+  { label: "レビュー", text: "/codex:review --background", hint: "" },
+  { label: "厳しめレビュー", text: "/codex:adversarial-review --background ", hint: "特に疑ってほしい所（なくてもよい）" },
+  { label: "任せる", text: "/codex:rescue --background ", hint: "Codex にやってほしいこと" },
+  { label: "状況", text: "/codex:status", hint: "" },
+  { label: "結果", text: "/codex:result", hint: "" },
+  { label: "止める", text: "/codex:cancel", hint: "" },
+];
+
+function codexSection(state: CodexPluginState, pick: (text: string, hint: string) => void): HTMLElement {
+  if (state === "missing" || state === "disabled") {
+    return h(
+      "div",
+      { class: "codex" },
+      h("h3", {}, "Codex"),
+      h(
+        "p",
+        { class: "muted small" },
+        state === "disabled"
+          ? "Codex のプラグインは入っていますが、オフになっています。/plugin から有効にできます。"
+          : "OpenAI の公式 Codex プラグインを入れると、ここに Codex のボタンが出ます。",
+      ),
+      h(
+        "div",
+        { class: "actions" },
+        state === "disabled"
+          ? h("button", { onclick: () => pick("/plugin", "") }, "プラグインを開く（/plugin）")
+          : h("button", { onclick: () => pick("/plugin marketplace add openai/codex-plugin-cc", "") }, "入れ方の 1 行目を入れる"),
+      ),
+    );
+  }
+  return h(
+    "div",
+    { class: "codex" },
+    h("h3", {}, "Codex"),
+    h("div", { class: "codex-grid" }, ...CODEX_COMMANDS.map((c) => h("button", { title: c.text.trim(), onclick: () => pick(c.text, c.hint) }, c.label))),
+    state === "unknown" ? h("p", { class: "muted small" }, "Codex のプラグインが入っているか分かりませんでした。入っていないと、送っても動きません。") : null,
+  );
+}
+
 async function showSkills(p: ProjectView, put: (text: string, hint: string) => void): Promise<void> {
   let skills: SkillView[];
+  let codexPlugin: CodexPluginState = "unknown";
   try {
-    skills = (await api<{ skills: SkillView[] }>(`/api/skills?id=${encodeURIComponent(p.id)}`)).skills;
+    const r = await api<{ skills: SkillView[]; codexPlugin?: CodexPluginState }>(`/api/skills?id=${encodeURIComponent(p.id)}`);
+    skills = r.skills;
+    codexPlugin = r.codexPlugin ?? "unknown";
   } catch (e) {
     handleError(e);
     return;
@@ -987,11 +1037,12 @@ async function showSkills(p: ProjectView, put: (text: string, hint: string) => v
   });
   const s = sheet(
     "Skill",
+    codexSection(codexPlugin, pick),
     skills.length > 8 ? filter : h("span"),
     skills.length
       ? h("div", { class: "skills" }, ...rows.map((r) => r.row))
       : h("p", { class: "muted" }, "~/.claude/skills と、このプロジェクトの .claude/skills に Skill がありません。"),
-    h("p", { class: "muted small" }, "選ぶと入力欄に入ります。送信は自分で押してください。プラグインの Skill と組み込みのコマンドはここに出ません。ターミナルで / を打つと Claude Code 自身の一覧が出ます。"),
+    h("p", { class: "muted small" }, "選ぶと入力欄に入ります。送信は自分で押してください。Codex 以外のプラグインの Skill と組み込みのコマンドはここに出ません。ターミナルで / を打つと Claude Code 自身の一覧が出ます。"),
     h(
       "div",
       { class: "actions" },

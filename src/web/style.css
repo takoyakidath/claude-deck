@@ -495,6 +495,21 @@ header .spacer {
 }
 
 /* ---- skills sheet ---- */
+.codex {
+  margin: 0 0 12px;
+}
+.codex h3 {
+  margin: 4px 0 8px;
+  font-size: 15px;
+}
+.codex-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.codex-grid button {
+  min-height: 44px;
+}
 .skills {
   display: grid;
   gap: 6px;
