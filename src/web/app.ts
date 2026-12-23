@@ -21,6 +21,16 @@ interface ProjectView {
   previouslyOpen: boolean;
   lastOpened: number;
   modifiedAt: number;
+  /** What the project was last started with. */
+  agent: Agent;
+}
+
+type Agent = "claude" | "codex";
+const AGENT_LABEL: Record<Agent, string> = { claude: "Claude", codex: "Codex" };
+
+/** The state's label, naming Codex instead of Claude for a Codex project. */
+function stateLabel(p: ProjectView): string {
+  return p.state === "shell" ? `${AGENT_LABEL[p.agent ?? "claude"]}停止` : STATE_LABEL[p.state];
 }
 
 const STATE_LABEL: Record<State, string> = {
@@ -131,7 +141,7 @@ async function refreshProjects(): Promise<void> {
   for (const p of projects) {
     const before = prev.get(p.session);
     if (before && !isWaiting(before) && isWaiting(p.state) && p.session !== currentSession) {
-      toast(`${p.repo}: ${STATE_LABEL[p.state]}`);
+      toast(`${p.repo}: ${stateLabel(p)}`);
     }
   }
   const waiting = projects.filter((p) => isWaiting(p.state)).length;
@@ -275,7 +285,7 @@ function timeAgo(ms: number): string {
 }
 
 function badge(p: ProjectView): HTMLElement {
-  const label = p.state === "none" && p.previouslyOpen ? "前回あり" : STATE_LABEL[p.state];
+  const label = p.state === "none" && p.previouslyOpen ? "前回あり" : stateLabel(p);
   const guess = p.stateSource === "poll" ? "（推測）" : "";
   return h("span", { class: `badge s-${p.state}${p.previouslyOpen ? " prev" : ""}`, title: guess }, label + guess);
 }
@@ -361,7 +371,7 @@ function showList(): void {
             h(
               "button",
               { class: `card${isWaiting(p.state) ? " attention" : ""}`, onclick: () => openProject(p) },
-              h("div", { class: "row" }, h("span", { class: "name" }, p.repo), badge(p)),
+              h("div", { class: "row" }, h("span", { class: "name" }, p.repo), p.agent === "codex" ? h("span", { class: "badge agent" }, "Codex") : null, badge(p)),
               h("div", { class: "meta" }, `${p.owner}${p.host !== "github.com" ? ` @ ${p.host}` : ""}`, h("span", {}, timeAgo(Math.max(p.lastOpened, p.modifiedAt)))),
               p.lastMessage && p.state !== "none" ? h("div", { class: "last" }, p.lastMessage) : null,
             ),
@@ -416,25 +426,43 @@ async function openProject(p: ProjectView): Promise<void> {
   } catch (e) {
     handleError(e);
   }
+  let agent: Agent = p.agent ?? "claude";
   const start = async (mode: "continue" | "new") => {
     s.close();
     try {
-      await api("/api/sessions", { method: "POST", body: { project: p.id, mode } });
+      await api("/api/sessions", { method: "POST", body: { project: p.id, mode, agent } });
       location.hash = `#/p/${encodeURIComponent(p.id)}`;
     } catch (e) {
       handleError(e);
     }
   };
+  const note = h("p", {});
+  const contBtn = h("button", { onclick: () => start("continue") }, "");
+  const newBtn = h("button", { onclick: () => start("new") }, "新しく始める");
+  const segs = (["claude", "codex"] as Agent[]).map((a) =>
+    h("button", { class: "seg-btn", onclick: () => ((agent = a), render()) }, AGENT_LABEL[a]),
+  );
+  function render(): void {
+    segs.forEach((b, i) => b.classList.toggle("on", (["claude", "codex"] as Agent[])[i] === agent));
+    // Claude Code's history is found by folder. Codex's is not looked up: "続きから" is offered as is.
+    const likely = agent === "claude" ? hasHistory : p.previouslyOpen && p.agent === "codex";
+    note.textContent =
+      agent === "claude"
+        ? hasHistory
+          ? "前の会話があります。"
+          : "このフォルダでの会話は見つかりませんでした。"
+        : "Codex の「続きから」は、このフォルダでいちばん最近の会話を開きます（codex resume --last）。状態は画面の動きからの推測になり、承認のボタン・使用量・Skill は出ません。";
+    contBtn.textContent = agent === "claude" ? "続きから（--continue）" : "続きから（resume --last）";
+    contBtn.className = likely ? "primary" : "";
+    newBtn.className = likely ? "" : "primary";
+  }
   const s = sheet(
     p.repo,
-    h("p", {}, hasHistory ? "前の会話があります。" : "このフォルダでの会話は見つかりませんでした。"),
-    h(
-      "div",
-      { class: "actions" },
-      h("button", { class: hasHistory ? "primary" : "", onclick: () => start("continue") }, "続きから（--continue）"),
-      h("button", { class: hasHistory ? "" : "primary", onclick: () => start("new") }, "新しく始める"),
-    ),
+    h("div", { class: "seg" }, ...segs),
+    note,
+    h("div", { class: "actions" }, contBtn, newBtn),
   );
+  render();
 }
 
 function showNewSheet(): void {
@@ -517,6 +545,7 @@ function showTerminal(projectId: string): void {
 
   const termEl = h("div", { class: "term" });
   const stateEl = h("span", { class: "badge" });
+  const agentTag = h("span", { class: "badge agent hidden" });
   const title = h("span", { class: "name" }, project?.repo ?? projectId);
   let ws: WebSocket | null = null;
   let closed = false;
@@ -586,14 +615,19 @@ function showTerminal(projectId: string): void {
     if (!project) return;
     title.textContent = project.repo;
     stateEl.className = `badge s-${project.state}`;
-    stateEl.textContent = STATE_LABEL[project.state] + (project.stateSource === "poll" ? "（推測）" : "");
+    stateEl.textContent = stateLabel(project) + (project.stateSource === "poll" ? "（推測）" : "");
+    const codex = project.agent === "codex";
+    skillBtn.classList.toggle("hidden", codex);
+    agentTag.textContent = codex ? "Codex" : "";
+    agentTag.classList.toggle("hidden", !codex);
     keybar.classList.toggle("asking", project.state === "waiting_permission");
     checkChoicesSoon();
     const waitingElsewhere = projects.filter((p) => p.id !== projectId && isWaiting(p.state)).length;
     back.textContent = waitingElsewhere ? `← ${waitingElsewhere}` : "←";
     const b = activeBlock();
     const stopped = limitLeft();
-    usageChip.classList.toggle("hidden", !b && stopped === null);
+    // The usage numbers are Claude Code's; a Codex terminal does not show them.
+    usageChip.classList.toggle("hidden", project.agent === "codex" || (!b && stopped === null));
     usageChip.classList.toggle("limit", stopped !== null);
     if (stopped !== null) {
       usageChip.textContent = `⛔${clock(stopped)}`;
@@ -837,6 +871,8 @@ function showTerminal(projectId: string): void {
     });
   }
 
+  const skillBtn = h("button", { class: "sub", title: "Skill を選ぶ", onclick: () => project && showSkills(project, putInComposer) }, "Skill");
+
   const view = h(
     "div",
     { class: "page terminal" },
@@ -845,6 +881,7 @@ function showTerminal(projectId: string): void {
       {},
       back,
       title,
+      agentTag,
       stateEl,
       h("span", { class: "spacer" }),
       usageChip,
@@ -862,7 +899,7 @@ function showTerminal(projectId: string): void {
     h(
       "div",
       { class: "composer" },
-      h("button", { class: "sub", title: "Skill を選ぶ", onclick: () => project && showSkills(project, putInComposer) }, "Skill"),
+      skillBtn,
       composer,
       h("button", { class: "primary", onclick: () => sendText(true) }, "送信"),
       h("button", { class: "sub", title: "Enter を押さずに貼るだけ", onclick: () => sendText(false) }, "貼る"),
@@ -921,7 +958,12 @@ function showTerminal(projectId: string): void {
     if (project.state === "none") {
       const id = project.id;
       api<{ hasHistory: boolean }>(`/api/projects/info?id=${encodeURIComponent(id)}`)
-        .then((info) => api("/api/sessions", { method: "POST", body: { project: id, mode: info.hasHistory ? "continue" : "new" } }))
+        .then((info) => {
+          const agent = project?.agent ?? "claude";
+          // Claude Code's history is known by folder; Codex's is not, so Codex resumes only a project it ran before.
+          const mode = agent === "codex" ? (project?.previouslyOpen ? "continue" : "new") : info.hasHistory ? "continue" : "new";
+          return api("/api/sessions", { method: "POST", body: { project: id, mode, agent } });
+        })
         .then(() => refreshProjects())
         .then(connect)
         .catch(handleError);

@@ -32,7 +32,7 @@ import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { AccessVerifier } from "./access.ts";
 import { DockerError, DockerView, findDockerSocket } from "./docker.ts";
-import { StateStore, needsAttention, type HookEvent } from "./state.ts";
+import { StateStore, needsAttention, type HookEvent, type Agent } from "./state.ts";
 import { Tmux, sessionNameFor } from "./tmux.ts";
 
 const MAX_BODY = 256 * 1024;
@@ -347,22 +347,31 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       previouslyOpen: st.state === "none" && store.wasKnown(session),
       lastOpened: store.lastOpened(p.id),
       modifiedAt: p.modifiedAt,
+      agent: store.agentOf(p.id),
     };
   }
 
-  async function ensureSession(p: Project, mode: "continue" | "new"): Promise<string> {
+  /** agent: what to start when there is no session yet (an existing session is kept as it is). */
+  async function ensureSession(p: Project, mode: "continue" | "new", agent: Agent = "claude"): Promise<string> {
     const name = sessionNameFor(p.host, p.owner, p.repo, p.path);
     if (!(await tmux.hasSession(name))) {
-      const cmd = mode === "continue" ? `${cfg.claudeCommand} --continue` : cfg.claudeCommand;
+      const cmd =
+        agent === "codex"
+          ? mode === "continue"
+            ? `${cfg.codexCommand} resume --last`
+            : cfg.codexCommand
+          : mode === "continue"
+            ? `${cfg.claudeCommand} --continue`
+            : cfg.claudeCommand;
       await tmux.newSession({
         name,
         dir: p.path,
         env: { CLAUDE_DECK_SESSION: name, CLAUDE_DECK_URL: baseUrl },
         startCommand: cmd,
       });
-      log(`started session ${name} (${mode})`);
-    }
-    store.markOpened(p.id, name);
+      log(`started session ${name} (${agent}, ${mode})`);
+      store.markOpened(p.id, name, Date.now(), agent);
+    } else store.markOpened(p.id, name);
     await poll();
     return name;
   }
@@ -617,7 +626,8 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       const proj = projectFromId(cfg.ghqRoot, String(body.project ?? ""));
       if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
       const mode = body.mode === "new" ? "new" : "continue";
-      const session = await ensureSession(proj, mode);
+      const agent: Agent = body.agent === "codex" ? "codex" : "claude";
+      const session = await ensureSession(proj, mode, agent);
       return send(res, 200, { session, project: projectView(proj) });
     }
 
