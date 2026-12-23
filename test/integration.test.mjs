@@ -30,7 +30,8 @@ emit '{"hook_event_name":"SessionStart"}'
 while IFS= read -r line; do
   emit '{"hook_event_name":"UserPromptSubmit"}'
   sleep 1
-  echo "got: $line"
+  # ESC shown as the text "ESC", so escape sequences typed in show up as text and are not run.
+  echo "got: \${line//\$'\\e'/ESC}"
   emit "{\\"hook_event_name\\":\\"Stop\\",\\"last_assistant_message\\":\\"done: $line\\"}"
 done
 `,
@@ -239,6 +240,36 @@ test("dragging scrolls tmux's history; typing returns to the live screen first",
   assert.deepEqual(control.at(-1), { t: "scrolled", back: false });
   assert.equal(inMode(), "0");
   ws.close();
+});
+
+test("a full-screen program with the mouse on gets wheel events instead of copy mode", async () => {
+  const ws = new WebSocket(`${base.replace("http", "ws")}/ws/term?session=${project.session}&cols=100&rows=30`, {
+    headers: { Origin: base, Cookie: cookie },
+  });
+  let out = "";
+  const control = [];
+  ws.on("message", (d, isBinary) => (isBinary ? control.push(JSON.parse(d.toString())) : (out += d.toString())));
+  await new Promise((r, j) => (ws.on("open", r), ws.on("error", j)));
+  const fmt = (f) => execFileSync("tmux", ["-L", socket, "display-message", "-p", "-t", `=${project.session}:`, f], { encoding: "utf8" }).trim();
+  // What Claude Code's full-screen mode does: alternate screen plus SGR mouse reporting.
+  const pane = fmt("#{pane_tty}");
+  fs.writeFileSync(pane, "\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+  await waitFor(async () => fmt("#{alternate_on} #{mouse_sgr_flag}") === "1 1", "full-screen modes");
+  try {
+    ws.send(JSON.stringify({ t: "s", n: 7 })); // 2 wheel steps up, 1 line kept for later
+    await waitFor(async () => control.length >= 1, "scroll answer");
+    assert.deepEqual(control.at(-1), { t: "scrolled", back: false });
+    assert.equal(fmt("#{pane_in_mode}"), "0", "no copy mode");
+    ws.send(JSON.stringify({ t: "s", n: -1 })); // with the kept line: 0 steps
+    ws.send(JSON.stringify({ t: "s", n: -3 })); // 1 step down
+    await waitFor(async () => control.length >= 3, "scroll answers");
+    ws.send(JSON.stringify({ t: "i", d: "\r" }));
+    // The fake reads a line: the wheel events arrive as its input, in order.
+    await waitFor(async () => /got: ESC\[<64;\d+;\d+MESC\[<64;\d+;\d+MESC\[<65;\d+;\d+M/.test(out), "wheel events reach the program");
+  } finally {
+    fs.writeFileSync(pane, "\x1b[?1006l\x1b[?1000l\x1b[?1049l");
+    ws.close();
+  }
 });
 
 test("composer text is pasted and submitted; Stop hook updates state and last message", async () => {
