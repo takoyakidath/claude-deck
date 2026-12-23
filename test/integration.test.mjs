@@ -174,6 +174,30 @@ test("bad names and duplicates are refused", async () => {
   assert.equal((await req("/api/projects", { method: "POST", body: { kind: "empty", owner: "tester", repo: "demo" } })).status, 400);
 });
 
+test("an open approval prompt stays known while other tools finish", async () => {
+  const token = fs.readFileSync(path.join(dataDir, "hook-token"), "utf8").trim();
+  const hook = (body) => req("/api/hook", { method: "POST", body: { session: project.session, ...body }, headers: { Authorization: `Bearer ${token}` } });
+  const view = async () => (await req("/api/projects")).data.projects.find((x) => x.id === project.id);
+  await hook({ event: "UserPromptSubmit" });
+  await hook({ event: "PermissionRequest" });
+  assert.equal((await view()).asking, true);
+  // a subagent's tool finishes while the prompt is open: the state says working, the prompt is still there
+  await hook({ event: "PostToolUse" });
+  const v = await view();
+  assert.equal(v.state, "working");
+  assert.equal(v.asking, true);
+  // the turn ends: no prompt any more
+  await hook({ event: "Stop" });
+  assert.equal((await view()).asking, false);
+  // answering from the deck also ends it
+  await hook({ event: "UserPromptSubmit" });
+  await hook({ event: "Notification", notificationType: "permission_prompt" });
+  assert.equal((await view()).asking, true);
+  assert.equal((await req(`/api/sessions/${project.session}/send`, { method: "POST", body: { text: "", enter: true } })).status, 200);
+  assert.equal((await view()).asking, false);
+  await hook({ event: "Stop" });
+});
+
 test("hook endpoint needs the hook token", async () => {
   const r = await req("/api/hook", { method: "POST", body: { session: project.session, event: "Stop" }, headers: { Authorization: "Bearer wrong" } });
   assert.equal(r.status, 401);

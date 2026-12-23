@@ -89,6 +89,12 @@ interface Persisted {
 
 export class StateStore {
   private hooks = new Map<string, HookRecord>();
+  /**
+   * Sessions with an approval prompt open. Unlike the state, other tools finishing meanwhile
+   * (a subagent, parallel or background tools) do not clear it: their PostToolUse would turn the
+   * state back to "working" while the prompt is still on screen, and hide its buttons.
+   */
+  private asking = new Set<string>();
   private statuses = new Map<string, SessionStatus>();
   private persisted: Persisted = { lastOpened: {}, agents: {}, known: {} };
   private readonly file: string;
@@ -116,7 +122,13 @@ export class StateStore {
     this.save();
   }
 
+  /** An approval prompt may be on screen (see `asking`). */
+  isAsking(session: string): boolean {
+    return this.asking.has(session);
+  }
+
   forget(session: string): void {
+    this.asking.delete(session);
     delete this.persisted.known[session];
     this.hooks.delete(session);
     this.statuses.delete(session);
@@ -146,6 +158,14 @@ export class StateStore {
   }
 
   applyHook(e: HookEvent, now = Date.now()): SessionState | null {
+    if (
+      e.event === "PermissionRequest" ||
+      (e.event === "Notification" && (e.notificationType === "permission_prompt" || e.notificationType === "elicitation_dialog"))
+    ) {
+      this.asking.add(e.session);
+    } else if (["UserPromptSubmit", "Stop", "StopFailure", "Interrupt", "SessionStart", "SessionEnd"].includes(e.event)) {
+      this.asking.delete(e.session);
+    }
     const state = stateForHook(e);
     if (!state) return null;
     const prev = this.hooks.get(e.session);
@@ -163,6 +183,7 @@ export class StateStore {
 
   /** Input typed from the deck answers a prompt; show working until hooks say otherwise. */
   noteUserInput(session: string, now = Date.now()): void {
+    this.asking.delete(session);
     const h = this.hooks.get(session);
     if (h && (h.state === "waiting_permission" || h.state === "waiting_input")) {
       this.hooks.set(session, { ...h, state: "working", at: now });
@@ -183,6 +204,7 @@ export class StateStore {
         state = "shell";
         source = "tmux";
         if (hook) this.hooks.delete(p.session);
+        this.asking.delete(p.session);
       } else if (hook && !(hook.state === "working" && now / 1000 - p.activity > STALE_WORKING_S && now - hook.at > STALE_WORKING_S * 1000)) {
         state = hook.state;
         source = "hook";
@@ -204,6 +226,7 @@ export class StateStore {
       });
     }
     for (const s of this.hooks.keys()) if (!next.has(s)) this.hooks.delete(s);
+    for (const s of this.asking) if (!next.has(s)) this.asking.delete(s);
     this.statuses = next;
     return next;
   }

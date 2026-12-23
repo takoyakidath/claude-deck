@@ -17,6 +17,8 @@ interface ProjectView {
   stateSource: "hook" | "poll" | "tmux";
   stateSince: number;
   lastMessage: string | null;
+  /** An approval prompt may be open, even if other tools running meanwhile made the state "working". */
+  asking?: boolean;
   attached: number;
   previouslyOpen: boolean;
   lastOpened: number;
@@ -680,8 +682,9 @@ function showTerminal(projectId: string): void {
     return out;
   }
   function checkChoices(): void {
-    // While Claude is working, a menu still on screen is an old one.
-    const menu: ChoiceMenu | null = project && project.state !== "working" ? findChoiceMenu(screenLines()) : null;
+    // While Claude is working, a menu still on screen is an old one, unless an approval prompt is
+    // open: tools running meanwhile (a subagent, parallel or background tools) report "working".
+    const menu: ChoiceMenu | null = project && (project.state !== "working" || project.asking) ? findChoiceMenu(screenLines()) : null;
     const sig = menu ? JSON.stringify(menu) : "";
     if (sig === shownMenu) return;
     shownMenu = sig;

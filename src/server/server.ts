@@ -343,6 +343,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       stateSource: st.source,
       stateSince: st.since,
       lastMessage: st.lastMessage ?? null,
+      asking: store.isAsking(session),
       attached: st.attached,
       previouslyOpen: st.state === "none" && store.wasKnown(session),
       lastOpened: store.lastOpened(p.id),
@@ -457,6 +458,8 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       };
       const prev = store.hookState(session);
       const st = store.applyHook(ev);
+      // Approval prompts are logged, so a missing button can be traced later.
+      if (ev.event === "PermissionRequest" || ev.notificationType === "permission_prompt") log(`hook ${ev.event}${ev.notificationType ? `/${ev.notificationType}` : ""} ${session}`);
       // The limit has its own message, so the usual "入力待ち" one is not sent for it.
       if (ev.event === "StopFailure" && ev.error === "rate_limit") onLimitHit(session);
       else {
