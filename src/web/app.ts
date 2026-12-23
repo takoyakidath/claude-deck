@@ -1846,12 +1846,62 @@ async function showBrowser(targetId: string): Promise<void> {
     return { x: ((clientX - r.left) / r.width) * frameW, y: ((clientY - r.top) / r.height) * frameH };
   };
   let down: { x: number; y: number; lastY: number; lastX: number; moved: boolean } | null = null;
+
+  // Two fingers zoom and move the picture on the phone only (the page itself is not zoomed);
+  // one finger still taps and scrolls the page. Ctrl + wheel zooms on a PC.
+  const fingers = new Map<number, { x: number; y: number }>();
+  let pinch: { dist: number; midX: number; midY: number } | null = null;
+  let zoom = 1;
+  let tx = 0;
+  let ty = 0;
+  const resetZoomBtn = h("button", { class: "zoom-reset hidden", onclick: () => setZoom(1, 0, 0) }, "等倍");
+  function setZoom(z: number, x: number, y: number): void {
+    const wrap = img.parentElement;
+    const W = wrap?.clientWidth ?? img.clientWidth;
+    const H = wrap?.clientHeight ?? img.clientHeight;
+    zoom = Math.min(5, Math.max(1, z));
+    const w = img.clientWidth * zoom;
+    const hgt = img.clientHeight * zoom;
+    tx = zoom === 1 ? 0 : Math.min(0, Math.max(W - w, x));
+    ty = zoom === 1 || hgt <= H ? 0 : Math.min(0, Math.max(H - hgt, y));
+    img.style.transform = zoom === 1 ? "" : `translate(${tx}px, ${ty}px) scale(${zoom})`;
+    wrap?.classList.toggle("zoomed", zoom > 1);
+    resetZoomBtn.classList.toggle("hidden", zoom === 1);
+  }
+  /** Zooms by `factor` keeping the point (cx, cy) on the screen where it is; dx/dy also moves it. */
+  function zoomAt(factor: number, cx: number, cy: number, dx = 0, dy = 0): void {
+    const r = (img.parentElement ?? img).getBoundingClientRect();
+    const px = cx - r.left;
+    const py = cy - r.top;
+    const next = Math.min(5, Math.max(1, zoom * factor));
+    const k = next / zoom;
+    setZoom(next, px - (px - tx) * k + dx, py - (py - ty) * k + dy);
+  }
+  const pinchOf = () => {
+    const [a, b] = [...fingers.values()];
+    return { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, midX: (a.x + b.x) / 2, midY: (a.y + b.y) / 2 };
+  };
+
   img.addEventListener("pointerdown", (e) => {
     e.preventDefault();
-    down = { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false };
     img.setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (fingers.size === 2) {
+      down = null; // a second finger: this is a pinch, not a tap or a scroll
+      pinch = pinchOf();
+      return;
+    }
+    if (fingers.size > 2 || pinch) return;
+    down = { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false };
   });
   img.addEventListener("pointermove", (e) => {
+    if (fingers.has(e.pointerId)) fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && fingers.size === 2) {
+      const now = pinchOf();
+      zoomAt(now.dist / pinch.dist, now.midX, now.midY, now.midX - pinch.midX, now.midY - pinch.midY);
+      pinch = now;
+      return;
+    }
     if (!down) return;
     if (Math.abs(e.clientX - down.x) + Math.abs(e.clientY - down.y) > 10) down.moved = true;
     if (!down.moved) return;
@@ -1862,13 +1912,23 @@ async function showBrowser(targetId: string): Promise<void> {
     down.lastX = e.clientX;
     down.lastY = e.clientY;
   });
+  const lift = (e: PointerEvent) => {
+    fingers.delete(e.pointerId);
+    if (fingers.size === 0) pinch = null; // the pinch ends only when every finger is up
+  };
   img.addEventListener("pointerup", (e) => {
-    if (down && !down.moved) send({ t: "click", ...toPage(e.clientX, e.clientY) });
+    if (down && !down.moved && !pinch) send({ t: "click", ...toPage(e.clientX, e.clientY) });
     down = null;
+    lift(e);
   });
-  img.addEventListener("pointercancel", () => (down = null));
+  img.addEventListener("pointercancel", (e) => {
+    down = null;
+    lift(e);
+  });
+  window.addEventListener("resize", () => setZoom(zoom, tx, ty));
   img.addEventListener("wheel", (e) => {
     e.preventDefault();
+    if (e.ctrlKey) return zoomAt(Math.exp(-e.deltaY / 200), e.clientX, e.clientY);
     send({ t: "scroll", ...toPage(e.clientX, e.clientY), dx: e.deltaX, dy: e.deltaY });
   });
 
@@ -1924,7 +1984,7 @@ async function showBrowser(targetId: string): Promise<void> {
       urlInput,
       h("button", { class: "sub", onclick: go }, "開く"),
     ),
-    h("div", { class: "screen-wrap" }, img, status),
+    h("div", { class: "screen-wrap" }, img, status, resetZoomBtn),
     h(
       "div",
       { class: "keybar" },
