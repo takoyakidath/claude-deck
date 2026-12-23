@@ -138,3 +138,34 @@ test("tells the phone whether the Codex plugin for Claude Code is installed", as
     else fs.writeFileSync(settings, hadSettings);
   }
 });
+
+test("the / candidates add plugin commands and built-ins; @ finds the project's files", async () => {
+  // a plugin installed the way Claude Code records it
+  const pluginRoot = path.join(config, "plugins", "cache", "mk", "tool", "1.0.0");
+  write(path.join(pluginRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "tool" }));
+  write(path.join(pluginRoot, "commands", "review.md"), "---\ndescription: プラグインのレビュー\n---\n");
+  write(path.join(pluginRoot, "skills", "inner", "SKILL.md"), "---\ndescription: hidden\nuser-invocable: false\n---\n");
+  write(path.join(config, "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "tool@mk": [{ installPath: pluginRoot }] } }));
+  const { commands } = await (await get("/api/complete/slash?id=github.com/tester/app")).json();
+  const by = Object.fromEntries(commands.map((c) => [c.name, c]));
+  assert.equal(by.review.source, "personal", "a skill keeps its own name");
+  assert.equal(by["tool:review"].source, "plugin");
+  assert.equal(by["tool:review"].description, "プラグインのレビュー");
+  assert.equal(by["tool:inner"], undefined);
+  assert.equal(by.compact.source, "builtin");
+
+  // turned off in settings.json: not offered
+  write(path.join(config, "settings.json"), JSON.stringify({ enabledPlugins: { "tool@mk": false } }));
+  const off = (await (await get("/api/complete/slash?id=github.com/tester/app")).json()).commands;
+  assert.equal(off.find((c) => c.name === "tool:review"), undefined);
+  fs.rmSync(path.join(config, "settings.json"));
+
+  write(path.join(project, "src", "main.ts"), "");
+  write(path.join(project, "docs", "main-notes.md"), "");
+  write(path.join(project, "node_modules", "x", "main.js"), "");
+  const r = await (await get("/api/complete/files?id=github.com/tester/app&q=main")).json();
+  assert.deepEqual(r.files.slice(0, 2).sort(), ["docs/main-notes.md", "src/main.ts"]);
+  assert.ok(!r.files.some((f) => f.includes("node_modules")));
+  assert.equal((await get("/api/complete/files?id=../../etc&q=passwd")).status, 404);
+  assert.equal((await get("/api/complete/slash?id=github.com/tester/app", false)).status, 401);
+});
