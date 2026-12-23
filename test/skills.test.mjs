@@ -112,3 +112,29 @@ test("a project with no skills of its own still shows the personal ones", async 
   const { skills } = await (await get("/api/skills?id=github.com/tester/empty")).json();
   assert.deepEqual(skills.map((s) => s.name).sort(), ["nofront", "old", "review"]);
 });
+
+test("tells the phone whether the Codex plugin for Claude Code is installed", async () => {
+  const state = async () => (await (await get("/api/skills?id=github.com/tester/app")).json()).codexPlugin;
+  const pluginsDir = path.join(config, "plugins");
+  const installed = path.join(pluginsDir, "installed_plugins.json");
+  const settings = path.join(config, "settings.json");
+  const hadSettings = fs.existsSync(settings) ? fs.readFileSync(settings, "utf8") : null;
+  try {
+    assert.equal(await state(), "missing");
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    fs.writeFileSync(installed, JSON.stringify({ version: 2, plugins: { "other@somewhere": [{ scope: "user" }] } }));
+    assert.equal(await state(), "missing");
+    fs.writeFileSync(installed, JSON.stringify({ version: 2, plugins: { "codex@openai-codex": [{ scope: "user" }] } }));
+    assert.equal(await state(), "installed");
+    fs.writeFileSync(settings, JSON.stringify({ enabledPlugins: { "codex@openai-codex": false } }));
+    assert.equal(await state(), "disabled");
+    fs.writeFileSync(settings, JSON.stringify({ enabledPlugins: { "codex@openai-codex": true } }));
+    assert.equal(await state(), "installed");
+    fs.writeFileSync(installed, "{ not json");
+    assert.equal(await state(), "unknown");
+  } finally {
+    fs.rmSync(pluginsDir, { recursive: true, force: true });
+    if (hadSettings === null) fs.rmSync(settings, { force: true });
+    else fs.writeFileSync(settings, hadSettings);
+  }
+});

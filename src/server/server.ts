@@ -27,7 +27,7 @@ import {
   type Project,
 } from "./projects.ts";
 import { PushService, type PushPayload } from "./push.ts";
-import { listSkills } from "./skills.ts";
+import { codexPluginState, listSkills } from "./skills.ts";
 import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { AccessVerifier } from "./access.ts";
@@ -611,7 +611,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     if (p === "/api/skills" && method === "GET") {
       const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
       if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
-      return send(res, 200, { skills: listSkills(proj.path) });
+      return send(res, 200, { skills: listSkills(proj.path), codexPlugin: codexPluginState() });
     }
 
     if (p === "/api/usage/summary" && method === "GET") {
