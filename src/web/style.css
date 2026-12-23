@@ -877,3 +877,55 @@ header .spacer {
 .composer .sub.hidden {
   display: none;
 }
+
+/* ---- candidates above the input box ---- */
+.suggest {
+  flex: none;
+  display: grid;
+  max-height: 40dvh;
+  overflow-y: auto;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+.suggest.hidden {
+  display: none;
+}
+.suggest-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  padding: 9px 12px;
+  min-width: 0;
+}
+.suggest-main {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 14px ui-monospace, "SF Mono", Menlo, monospace;
+}
+.suggest-sub {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+.suggest-row.ghost .suggest-main {
+  font: 14px system-ui, sans-serif;
+  white-space: normal;
+  max-width: none;
+  flex: 1;
+}
+.suggest-row.ghost {
+  flex-direction: column;
+  gap: 2px;
+}

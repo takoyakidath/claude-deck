@@ -27,7 +27,8 @@ import {
   type Project,
 } from "./projects.ts";
 import { PushService, type PushPayload } from "./push.ts";
-import { codexPluginState, listSkills } from "./skills.ts";
+import { codexPluginState, listSkills, listSlashCommands } from "./skills.ts";
+import { matchFiles, projectFiles } from "./files.ts";
 import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { AccessVerifier } from "./access.ts";
@@ -615,6 +616,18 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
       if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
       return send(res, 200, { skills: listSkills(proj.path), codexPlugin: codexPluginState() });
+    }
+
+    if (p === "/api/complete/slash" && method === "GET") {
+      const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
+      if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
+      return send(res, 200, { commands: listSlashCommands(proj.path) });
+    }
+    if (p === "/api/complete/files" && method === "GET") {
+      const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
+      if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
+      const q = (url.searchParams.get("q") ?? "").slice(0, 200);
+      return send(res, 200, { files: matchFiles(await projectFiles(proj.path), q) });
     }
 
     if (p === "/api/usage/summary" && method === "GET") {

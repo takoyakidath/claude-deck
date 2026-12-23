@@ -529,6 +529,28 @@ const KEYS2: { label: string; seq: string; cls?: string }[] = [
   { label: "Space", seq: " " },
 ];
 
+interface SlashCommandView {
+  name: string;
+  description: string;
+  argumentHint: string;
+  source: "personal" | "project" | "plugin" | "builtin";
+}
+const SOURCE_LABEL: Record<SlashCommandView["source"], string> = { personal: "個人", project: "このプロジェクト", plugin: "プラグイン", builtin: "組み込み" };
+
+/** Grey or dim text: how Claude Code draws a suggestion it has not been told to use. */
+function isGhostCell(cell: { isDim(): number; isFgPalette(): boolean; isFgRGB(): boolean; getFgColor(): number }): boolean {
+  if (cell.isDim()) return true;
+  const c = cell.getFgColor();
+  if (cell.isFgPalette()) return c === 8 || c === 59 || c === 102 || c === 145 || (c >= 237 && c <= 250);
+  if (cell.isFgRGB()) {
+    const r = (c >> 16) & 255;
+    const g = (c >> 8) & 255;
+    const b = c & 255;
+    return Math.max(r, g, b) - Math.min(r, g, b) < 24 && Math.max(r, g, b) < 190;
+  }
+  return false;
+}
+
 function showTerminal(projectId: string): void {
   let project = projects.find((p) => p.id === projectId);
   const term = new Terminal({
@@ -682,6 +704,11 @@ function showTerminal(projectId: string): void {
     return out;
   }
   function checkChoices(): void {
+    const g = project && project.agent !== "codex" ? readGhost() : "";
+    if (g !== ghost) {
+      ghost = g;
+      updateSuggest();
+    }
     // While Claude is working, a menu still on screen is an old one, unless an approval prompt is
     // open: tools running meanwhile (a subagent, parallel or background tools) report "working".
     const menu: ChoiceMenu | null = project && (project.state !== "working" || project.asking) ? findChoiceMenu(screenLines()) : null;
@@ -757,6 +784,164 @@ function showTerminal(projectId: string): void {
   composer.addEventListener("input", () => {
     if (!composer.value) composer.placeholder = "Claude に送る（日本語OK・複数行OK）";
   });
+
+  // ---- candidates above the input box: "/" commands, "@" files, and Claude's own suggestion ----
+  const suggestEl = h("div", { class: "suggest hidden" });
+  let slashList: SlashCommandView[] | null = null;
+  let slashLoading = false;
+  let fileTimer: number | undefined;
+  let fileQuery = "";
+  let files: string[] = [];
+  let ghost = "";
+  let shownSuggest = "";
+
+  /** The "/word" (only at the very start) or "@word" right before the caret. */
+  function currentToken(): { kind: "/" | "@"; query: string; start: number } | null {
+    const caret = composer.selectionStart ?? composer.value.length;
+    const before = composer.value.slice(0, caret);
+    const slash = /^\/(\S*)$/.exec(before);
+    if (slash) return { kind: "/", query: slash[1], start: 0 };
+    const at = /(^|\s)@(\S*)$/.exec(before);
+    if (at) return { kind: "@", query: at[2], start: before.length - at[2].length - 1 };
+    return null;
+  }
+
+  function replaceToken(start: number, text: string, hint = ""): void {
+    const caret = composer.selectionStart ?? composer.value.length;
+    composer.value = composer.value.slice(0, start) + text + composer.value.slice(caret);
+    const pos = start + text.length;
+    composer.dispatchEvent(new Event("input"));
+    if (hint) composer.placeholder = hint;
+    composer.focus();
+    composer.setSelectionRange(pos, pos);
+  }
+
+  /** A row that keeps the soft keyboard open when tapped. */
+  const suggestRow = (cls: string, onPick: () => void, ...children: (Node | string)[]) =>
+    h(
+      "button",
+      {
+        class: `suggest-row ${cls}`,
+        onpointerdown: (e: Event) => {
+          e.preventDefault();
+          onPick();
+        },
+      },
+      ...children,
+    );
+
+  function showSuggest(sig: string, rows: HTMLElement[]): void {
+    if (sig === shownSuggest) return;
+    shownSuggest = sig;
+    suggestEl.replaceChildren(...rows);
+    suggestEl.classList.toggle("hidden", rows.length === 0);
+    fitSoon();
+  }
+
+  function updateSuggest(): void {
+    const tok = currentToken();
+    if (tok?.kind === "/") {
+      if (!slashList) {
+        if (!slashLoading && project) {
+          slashLoading = true;
+          api<{ commands: SlashCommandView[] }>(`/api/complete/slash?id=${encodeURIComponent(project.id)}`)
+            .then((r) => (slashList = r.commands))
+            .catch(() => (slashList = []))
+            .finally(() => ((slashLoading = false), updateSuggest()));
+        }
+        return showSuggest("", []);
+      }
+      const q = tok.query.toLowerCase();
+      const hits = slashList
+        .filter((c) => c.name.toLowerCase().includes(q))
+        .sort((a, b) => Number(!a.name.toLowerCase().startsWith(q)) - Number(!b.name.toLowerCase().startsWith(q)) || a.name.length - b.name.length)
+        .slice(0, 8);
+      return showSuggest(
+        "/" + hits.map((c) => c.name).join(","),
+        hits.map((c) =>
+          suggestRow(
+            "cmd",
+            () => replaceToken(0, `/${c.name} `, c.argumentHint),
+            h("span", { class: "suggest-main" }, `/${c.name}`),
+            h("span", { class: "suggest-sub" }, c.description || SOURCE_LABEL[c.source]),
+          ),
+        ),
+      );
+    }
+    if (tok?.kind === "@") {
+      if (tok.query !== fileQuery || !files.length) {
+        fileQuery = tok.query;
+        clearTimeout(fileTimer);
+        fileTimer = window.setTimeout(() => {
+          if (!project) return;
+          const q = fileQuery;
+          api<{ files: string[] }>(`/api/complete/files?id=${encodeURIComponent(project.id)}&q=${encodeURIComponent(q)}`)
+            .then((r) => {
+              if (q !== fileQuery) return;
+              files = r.files;
+              updateSuggest();
+            })
+            .catch(() => {});
+        }, 150);
+      }
+      const hits = files.slice(0, 8);
+      return showSuggest(
+        "@" + hits.join(","),
+        hits.map((f) => {
+          const cut = f.lastIndexOf("/");
+          return suggestRow(
+            "file",
+            () => replaceToken(tok.start, `@${f} `),
+            h("span", { class: "suggest-main" }, f.slice(cut + 1)),
+            h("span", { class: "suggest-sub" }, cut > 0 ? f.slice(0, cut) : ""),
+          );
+        }),
+      );
+    }
+    files = [];
+    fileQuery = "";
+    if (!composer.value && ghost) {
+      const text = ghost;
+      return showSuggest(
+        "ghost:" + text,
+        [suggestRow("ghost", () => putInComposer(text, ""), h("span", { class: "suggest-main" }, "💡 " + text), h("span", { class: "suggest-sub" }, "Claude の提案（タップで入力欄へ）"))],
+      );
+    }
+    showSuggest("", []);
+  }
+  composer.addEventListener("input", updateSuggest);
+  composer.addEventListener("click", updateSuggest);
+  composer.addEventListener("blur", () => window.setTimeout(() => currentToken() === null && updateSuggest(), 0));
+
+  /** Reads Claude Code's suggested next prompt: the dim text in its empty input line. */
+  function readGhost(): string {
+    const buf = term.buffer.active;
+    const rule = (y: number) => /^[\s─━]{20,}$/.test(buf.getLine(y)?.translateToString(true) ?? "") && (buf.getLine(y)?.translateToString(true) ?? "").includes("──");
+    for (let y = buf.baseY + term.rows - 1; y >= buf.baseY; y--) {
+      const line = buf.getLine(y);
+      if (!line) continue;
+      const text = line.translateToString(true);
+      const x = text.search(/❯|>/);
+      if (x < 0 || x > 4 || /^\s*[❯>]\s*\d+[.)]/.test(text)) continue;
+      if (!rule(y - 1) && !rule(y + 1)) continue;
+      // The input line: is what follows the prompt sign dim (a suggestion) or typed text?
+      let out = "";
+      let dim: boolean | null = null;
+      for (let i = x + 1; i < line.length; i++) {
+        const cell = line.getCell(i);
+        if (!cell) break;
+        if (cell.getWidth() === 0) continue; // the second half of a wide (Japanese) character
+        const ch = cell.getChars();
+        if (dim === null && (ch === "" || ch === " " || ch === "\u00a0")) continue;
+        if (dim === null) dim = isGhostCell(cell);
+        out += ch || " ";
+      }
+      const s = out.replace(/\u00a0/g, " ").trim();
+      if (!dim || !s || /^Try "/.test(s)) return "";
+      return s.slice(0, 500);
+    }
+    return "";
+  }
 
   const directBtn = h(
     "button",
@@ -899,6 +1084,7 @@ function showTerminal(projectId: string): void {
     h("div", { class: "term-wrap" }, termEl, liveBtn),
     choicesEl,
     keybar,
+    suggestEl,
     h(
       "div",
       { class: "composer" },

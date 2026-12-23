@@ -174,3 +174,80 @@ function readJsonFile(file: string): unknown {
   if (fs.statSync(file).size > 4 * 1024 * 1024) throw new Error("too big");
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
+
+/** A "/" candidate for the phone's input box: a skill, a plugin's command or a built-in command. */
+export interface SlashCommand {
+  name: string; // without the leading "/"
+  description: string;
+  argumentHint: string;
+  source: "personal" | "project" | "plugin" | "builtin";
+}
+
+/**
+ * Built-in Claude Code commands worth offering on a phone. Claude Code's own "/" menu has more;
+ * these are the long-standing ones.
+ */
+const BUILTIN_COMMANDS: [string, string][] = [
+  ["clear", "会話を消して始め直す"],
+  ["compact", "会話を要約して文脈を空ける"],
+  ["context", "文脈の使用量を見る"],
+  ["model", "モデルを選ぶ"],
+  ["usage", "プランの使用量を見る"],
+  ["resume", "前の会話を開く"],
+  ["memory", "メモリ（CLAUDE.md）を編集する"],
+  ["init", "CLAUDE.md を作る"],
+  ["config", "設定を開く"],
+  ["plugin", "プラグインを入れる・管理する"],
+  ["help", "使い方"],
+];
+
+/** Commands and skills of installed, enabled plugins, named "<plugin>:<name>" as Claude Code does. */
+export function listPluginCommands(configDir = claudeConfigDir()): SlashCommand[] {
+  let installed: unknown;
+  let enabled: Record<string, unknown> | undefined;
+  try {
+    installed = readJsonFile(path.join(configDir, "plugins", "installed_plugins.json"));
+  } catch {
+    return [];
+  }
+  try {
+    enabled = (readJsonFile(path.join(configDir, "settings.json")) as { enabledPlugins?: Record<string, unknown> } | null)?.enabledPlugins;
+  } catch {
+    enabled = undefined;
+  }
+  const plugins = (installed as { plugins?: Record<string, unknown> } | null)?.plugins;
+  if (!plugins || typeof plugins !== "object") return [];
+  const out: SlashCommand[] = [];
+  for (const [key, entries] of Object.entries(plugins)) {
+    if (enabled && enabled[key] === false) continue;
+    const entry = Array.isArray(entries) ? (entries[0] as { installPath?: unknown } | undefined) : undefined;
+    const root = typeof entry?.installPath === "string" ? entry.installPath : "";
+    if (!root || !path.isAbsolute(root)) continue;
+    let pluginName = key.split("@")[0];
+    try {
+      const manifest = readJsonFile(path.join(root, ".claude-plugin", "plugin.json")) as { name?: unknown } | null;
+      if (typeof manifest?.name === "string" && /^[A-Za-z0-9._-]+$/.test(manifest.name)) pluginName = manifest.name;
+    } catch {
+      /* no manifest: the key's name */
+    }
+    for (const s of scanRoot(root, "personal")) {
+      out.push({ name: `${pluginName}:${s.name}`, description: s.description, argumentHint: s.argumentHint, source: "plugin" });
+    }
+  }
+  return out.slice(0, MAX_SKILLS);
+}
+
+/** Everything the phone offers after "/": skills first, then plugins, then built-ins. */
+export function listSlashCommands(projectPath: string, configDir = claudeConfigDir()): SlashCommand[] {
+  const seen = new Set<string>();
+  const out: SlashCommand[] = [];
+  const add = (c: SlashCommand) => {
+    if (seen.has(c.name)) return;
+    seen.add(c.name);
+    out.push(c);
+  };
+  for (const s of listSkills(projectPath, configDir)) add({ name: s.name, description: s.description, argumentHint: s.argumentHint, source: s.source });
+  for (const c of listPluginCommands(configDir)) add(c);
+  for (const [name, description] of BUILTIN_COMMANDS) add({ name, description, argumentHint: "", source: "builtin" });
+  return out;
+}
