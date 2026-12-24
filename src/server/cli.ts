@@ -170,9 +170,28 @@ function writeSettings(file: string, settings: Settings): void {
   fs.renameSync(tmp, file);
 }
 
+function statusLineCommand(): string {
+  return `${shQuote(process.execPath)} ${shQuote(path.join(HERE, "statusline.js"))}; exit 0 ${HOOK_MARK}`;
+}
+
+/** Sets claude-deck's status line, unless the user already has one of their own. */
+function addStatusLine(settings: Settings): string {
+  const cur = settings.statusLine as { command?: unknown } | undefined;
+  if (cur && !String(cur.command ?? "").includes(HOOK_MARK)) {
+    return "ステータスラインは自分のものが設定済みなので変えません（使用量の％は出ません）。";
+  }
+  settings.statusLine = { type: "command", command: statusLineCommand(), padding: 0 };
+  return "ステータスラインに使用量（5時間枠・週）の％を出し、claude-deck の使用量の画面にも渡します。";
+}
+
+function removeStatusLine(settings: Settings): void {
+  const cur = settings.statusLine as { command?: unknown } | undefined;
+  if (cur && String(cur.command ?? "").includes(HOOK_MARK)) delete settings.statusLine;
+}
+
 function installHooks(dryRun: boolean): number {
-  if (!fs.existsSync(path.join(HERE, "hook.js"))) {
-    console.error("dist/hook.js がありません。先に npm run build を実行してください。");
+  if (!fs.existsSync(path.join(HERE, "hook.js")) || !fs.existsSync(path.join(HERE, "statusline.js"))) {
+    console.error("dist/hook.js か dist/statusline.js がありません。先に npm run build を実行してください。");
     return 1;
   }
   const file = claudeSettingsPath();
@@ -182,12 +201,14 @@ function installHooks(dryRun: boolean): number {
     settings.hooks[ev] ??= [];
     settings.hooks[ev].push({ hooks: [{ type: "command", command: hookCommand(), timeout: 5 }] });
   }
+  const statusNote = addStatusLine(settings);
   if (dryRun) {
     console.log(JSON.stringify(settings, null, 2));
     return 0;
   }
   writeSettings(file, settings);
   console.log(`${file} に hooks を追加しました（${HOOK_EVENTS.join(", ")}）。既に動いている claude には次の起動から効きます。`);
+  console.log(statusNote);
   return 0;
 }
 
@@ -197,8 +218,10 @@ function uninstallHooks(): number {
     console.log("設定ファイルがありません。何もしません。");
     return 0;
   }
-  writeSettings(file, stripOurs(readSettings(file)));
-  console.log(`${file} から claude-deck の hooks を外しました。`);
+  const settings = stripOurs(readSettings(file));
+  removeStatusLine(settings);
+  writeSettings(file, settings);
+  console.log(`${file} から claude-deck の hooks とステータスラインを外しました。`);
   return 0;
 }
 

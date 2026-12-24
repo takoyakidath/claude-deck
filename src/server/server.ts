@@ -29,6 +29,7 @@ import {
 import { PushService, type PushPayload } from "./push.ts";
 import { codexPluginState, listSkills, listSlashCommands } from "./skills.ts";
 import { matchFiles, projectFiles } from "./files.ts";
+import { loadRateLimits, type RateLimits } from "./ratelimits.ts";
 import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
 import { AccessVerifier } from "./access.ts";
@@ -158,8 +159,8 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       .catch((e) => log(`push failed: ${(e as Error).message}`));
   }
 
-  function summaryWithLimit(): UsageSummary & { limit: { at: number; resetAt: number } | null } {
-    return { ...usageSummary(), limit: limit && { at: limit.at, resetAt: limit.resetAt } };
+  function summaryWithLimit(): UsageSummary & { limit: { at: number; resetAt: number } | null; rateLimits: RateLimits | null } {
+    return { ...usageSummary(), limit: limit && { at: limit.at, resetAt: limit.resetAt }, rateLimits: loadRateLimits(cfg.dataDir) };
   }
 
   function notifyIfNeeded(session: string, prev: ReturnType<StateStore["hookState"]>, next: ReturnType<StateStore["applyHook"]>, message?: string): void {
@@ -634,7 +635,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       return send(res, 200, summaryWithLimit());
     }
     if (p === "/api/usage" && method === "GET") {
-      return send(res, 200, usageReport(cfg.ghqRoot));
+      return send(res, 200, { ...usageReport(cfg.ghqRoot), rateLimits: loadRateLimits(cfg.dataDir) });
     }
 
     if (p === "/api/sessions" && method === "POST") {
