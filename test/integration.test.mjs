@@ -397,3 +397,43 @@ test("the installed hook command is silent and exits 0 outside claude-deck sessi
   });
   assert.equal(out2, "");
 });
+
+test("the status line saves the plan's limits for the usage screen and prints them", async () => {
+  const s = JSON.parse(run(["install-hooks", "--dry-run"]));
+  assert.equal(s.statusLine.type, "command");
+  const cmd = s.statusLine.command;
+  const resets = Math.floor(Date.now() / 1000) + 3600;
+  const input = JSON.stringify({ rate_limits: { five_hour: { used_percentage: 23.4, resets_at: resets }, seven_day: { used_percentage: 41, resets_at: resets + 86400 } } });
+  const out = execFileSync("bash", ["-c", cmd], { env, input, encoding: "utf8" });
+  assert.equal(out, "5h 23% · 週 41%");
+  const mode = fs.statSync(path.join(dataDir, "rate-limits.json")).mode & 0o777;
+  assert.equal(mode, 0o600);
+  const r = await req("/api/usage/summary");
+  assert.equal(r.data.rateLimits.fiveHour.used, 23.4);
+  assert.equal(r.data.rateLimits.fiveHour.resetsAt, resets * 1000);
+  assert.equal((await req("/api/usage")).data.rateLimits.sevenDay.used, 41);
+
+  // no rate_limits (API key, or before the first reply): prints nothing, keeps the last ones
+  assert.equal(execFileSync("bash", ["-c", cmd], { env, input: '{"model":{}}', encoding: "utf8" }), "");
+  assert.equal(execFileSync("bash", ["-c", cmd], { env, input: "not json", encoding: "utf8" }), "");
+  assert.equal((await req("/api/usage/summary")).data.rateLimits.fiveHour.used, 23.4);
+
+  // a window whose reset has passed is not shown
+  const past = Math.floor(Date.now() / 1000) - 10;
+  execFileSync("bash", ["-c", cmd], { env, input: JSON.stringify({ rate_limits: { five_hour: { used_percentage: 90, resets_at: past }, seven_day: { used_percentage: 50, resets_at: resets } } }), encoding: "utf8" });
+  const after = (await req("/api/usage/summary")).data.rateLimits;
+  assert.equal(after.fiveHour, null);
+  assert.equal(after.sevenDay.used, 50);
+});
+
+test("install-hooks leaves the user's own status line alone", () => {
+  fs.mkdirSync(claudeDir, { recursive: true });
+  const settingsFile = path.join(claudeDir, "settings.json");
+  const mine = { statusLine: { type: "command", command: "echo mine" } };
+  fs.writeFileSync(settingsFile, JSON.stringify(mine));
+  run(["install-hooks"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile, "utf8")).statusLine, mine.statusLine);
+  run(["uninstall-hooks"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile, "utf8")), mine);
+  fs.rmSync(settingsFile);
+});

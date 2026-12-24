@@ -12,6 +12,7 @@ fs.mkdirSync(path.join(dist, "web"), { recursive: true });
 const node = { bundle: true, platform: "node", format: "esm", target: "node20", sourcemap: true, logLevel: "warning" };
 await build({ ...node, entryPoints: [path.join(root, "src/server/cli.ts")], outfile: path.join(dist, "cli.js"), external: ["node-pty", "ws", "web-push"] });
 await build({ ...node, entryPoints: [path.join(root, "src/hook/hook.ts")], outfile: path.join(dist, "hook.js") });
+await build({ ...node, entryPoints: [path.join(root, "src/hook/statusline.ts")], outfile: path.join(dist, "statusline.js") });
 await build({
   entryPoints: [path.join(root, "src/web/app.ts")],
   outfile: path.join(dist, "web/app.js"),

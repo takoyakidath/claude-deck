@@ -999,3 +999,57 @@ header .spacer {
     display: none;
   }
 }
+
+/* ---- plan limits (same numbers as /usage) ---- */
+.limit-row {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+.limit-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.limit-pct {
+  font-size: 26px;
+  font-weight: 700;
+}
+.limit-bar {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+.limit-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+.limit-bar i.low,
+.usage-time i[data-level="low"],
+.usage-time [data-level="low"] {
+  background: #3fb950;
+}
+.limit-bar i.mid,
+.usage-time [data-level="mid"] {
+  background: #d29922;
+}
+.limit-bar i.high,
+.usage-time [data-level="high"] {
+  background: #f85149;
+}
+.limit-pct.mid {
+  color: #d29922;
+}
+.limit-pct.high {
+  color: #f85149;
+}
+.usage-details {
+  margin-top: 8px;
+}
+.usage-details > summary {
+  cursor: pointer;
+  padding: 8px 0;
+  color: var(--muted);
+}

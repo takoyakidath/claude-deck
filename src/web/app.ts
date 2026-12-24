@@ -178,6 +178,13 @@ interface UsageSummary {
   block: { start: number; end: number; total: number; messages: number } | null;
   /** Set while Claude Code is stopped at the usage limit, until the expected reset. */
   limit: { at: number; resetAt: number } | null;
+  /** The plan's limits as Claude Code reports them (same as /usage), when known. */
+  rateLimits?: RateLimitsView | null;
+}
+interface RateLimitsView {
+  fiveHour: { used: number; resetsAt: number } | null;
+  sevenDay: { used: number; resetsAt: number } | null;
+  observedAt: number;
 }
 let usageSummary: UsageSummary | null = null;
 /** Server clock minus this device's clock, so the countdown matches the server's window. */
@@ -203,6 +210,19 @@ function activeBlock(): (NonNullable<UsageSummary["block"]> & { left: number; ra
   if (now >= b.end) return null;
   return { ...b, left: b.end - now, ratio: Math.min(1, Math.max(0, (now - b.start) / (b.end - b.start))) };
 }
+
+/** The plan's 5-hour and weekly limits with time left, leaving out a window that has reset. */
+function planLimits(rl = usageSummary?.rateLimits): { five: { used: number; left: number } | null; week: { used: number; left: number } | null } | null {
+  if (!rl) return null;
+  const now = Date.now() + usageSkew;
+  const of = (w: { used: number; resetsAt: number } | null) => (w && w.resetsAt > now ? { used: w.used, left: w.resetsAt - now } : null);
+  const five = of(rl.fiveHour);
+  const week = of(rl.sevenDay);
+  return five || week ? { five, week } : null;
+}
+const pct = (n: number) => `${Math.round(n)}%`;
+/** Green, then amber from 70%, red from 90%. */
+const levelOf = (n: number) => (n >= 90 ? "high" : n >= 70 ? "mid" : "low");
 
 /** Time left until the expected reset while stopped at the usage limit, or null. */
 function limitLeft(): number | null {
@@ -332,6 +352,22 @@ function showList(): void {
       );
       return;
     }
+    const pl = planLimits();
+    if (pl) {
+      const main = pl.five ?? pl.week!;
+      usageStrip.classList.remove("idle");
+      usageFill.style.width = `${main.used}%`;
+      usageFill.dataset.level = levelOf(main.used);
+      usageText.replaceChildren(
+        ...(pl.five
+          ? [h("span", { class: "muted" }, "5時間"), h("span", { class: "strong" }, pct(pl.five.used)), h("span", { class: "muted" }, `リセットまで ${duration(pl.five.left)}`)]
+          : []),
+        ...(pl.week ? [h("span", { class: "muted" }, "週"), h("span", { class: "strong" }, pct(pl.week.used))] : []),
+        h("span", { class: "muted usage-strip-more" }, "›"),
+      );
+      return;
+    }
+    delete usageFill.dataset.level;
     usageFill.style.width = `${(b?.ratio ?? 0) * 100}%`;
     usageText.replaceChildren(
       h("span", { class: "muted" }, "5時間枠"),
@@ -651,11 +687,15 @@ function showTerminal(projectId: string): void {
     const b = activeBlock();
     const stopped = limitLeft();
     // The usage numbers are Claude Code's; a Codex terminal does not show them.
-    usageChip.classList.toggle("hidden", project.agent === "codex" || (!b && stopped === null));
+    const pl = planLimits();
+    usageChip.classList.toggle("hidden", project.agent === "codex" || (!b && stopped === null && !pl?.five));
     usageChip.classList.toggle("limit", stopped !== null);
     if (stopped !== null) {
       usageChip.textContent = `⛔${clock(stopped)}`;
       usageChip.title = `使用量の上限に到達。あと ${duration(stopped)} でリセット（推定）`;
+    } else if (pl?.five) {
+      usageChip.textContent = `${pct(pl.five.used)}·${clock(pl.five.left)}`;
+      usageChip.title = `5時間枠 ${pct(pl.five.used)} 使用・あと ${duration(pl.five.left)} でリセット${pl.week ? `・週 ${pct(pl.week.used)}` : ""}`;
     } else if (b) {
       usageChip.textContent = `⏱${clock(b.left)}`;
       usageChip.title = `5時間枠 あと ${duration(b.left)} · ${compact(b.total)} トークン · ${b.messages}回`;
@@ -1490,6 +1530,43 @@ async function showDocker(): Promise<void> {
   }, 10_000);
 }
 
+/** The plan's limits, as big bars: how much of the 5-hour and weekly limits is used. */
+function planLimitCard(rl: RateLimitsView | null): HTMLElement {
+  const pl = planLimits(rl);
+  if (!pl) {
+    return h(
+      "div",
+      { class: "usage-card" },
+      h("p", { class: "strong" }, "プランの上限の何％を使ったかは、まだわかりません"),
+      h("p", { class: "muted small" }, "Claude Code を一度動かすと、ステータスラインから受け取って出します（claude-deck install-hooks で設定）。"),
+    );
+  }
+  const at = (left: number) => {
+    const d = new Date(Date.now() + usageSkew + left);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    const hm = `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+    return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  };
+  const row = (name: string, w: { used: number; left: number } | null) =>
+    w
+      ? h(
+          "div",
+          { class: "limit-row" },
+          h("div", { class: "limit-head" }, h("span", { class: "strong" }, name), h("span", { class: `limit-pct ${levelOf(w.used)}` }, pct(w.used))),
+          h("div", { class: "limit-bar" }, h("i", { class: levelOf(w.used), style: `width:${w.used}%` })),
+          h("div", { class: "muted small" }, `残り ${pct(100 - w.used)} · ${at(w.left)} にリセット（あと ${w.left >= 86_400_000 ? `${Math.floor(w.left / 86_400_000)}日${Math.floor((w.left % 86_400_000) / 3_600_000)}時間` : duration(w.left)}）`),
+        )
+      : h("div", { class: "limit-row muted small" }, `${name}：情報なし`);
+  const age = Date.now() + usageSkew - (rl?.observedAt ?? 0);
+  return h(
+    "div",
+    { class: "usage-card" },
+    row("5時間枠", pl.five),
+    row("1週間", pl.week),
+    h("p", { class: "muted small" }, `Claude Code の /usage と同じ数字です。${age > 120_000 ? `${duration(age)}前` : "さっき"}の Claude Code の応答の時点。`),
+  );
+}
+
 async function showUsage(): Promise<void> {
   const body = h("div", { class: "usage" }, h("p", { class: "muted" }, "読み込み中…"));
   const s = sheet("使用量", body);
@@ -1499,9 +1576,9 @@ async function showUsage(): Promise<void> {
     return `${m}/${d}（${WEEK[new Date(y, m - 1, d).getDay()]}）`;
   };
   async function load(): Promise<void> {
-    let r: UsageReport;
+    let r: UsageReport & { rateLimits?: RateLimitsView | null };
     try {
-      r = await api<UsageReport>("/api/usage");
+      r = await api<UsageReport & { rateLimits?: RateLimitsView | null }>("/api/usage");
       void refreshUsage();
     } catch (e) {
       s.close();
@@ -1513,19 +1590,25 @@ async function showUsage(): Promise<void> {
       ...(stopped !== null
         ? [h("p", { class: "usage-limit" }, `上限に達して止まっています。あと ${duration(stopped)} で5時間枠がリセットされる見込みです（推定）。リセットされたら通知します。`)]
         : []),
-      usageBlockCard(r),
-      h("h3", {}, "期間ごと"),
-      usageTable("期間", r.periods),
-      h("h3", {}, "日ごと（直近7日）"),
-      usageTable("日", [...r.daily].reverse(), dayOf),
-      h("h3", {}, "プロジェクトごと（直近7日）"),
-      r.byProject.length ? usageTable("プロジェクト", r.byProject) : h("p", { class: "muted small" }, "記録がありません"),
-      h("h3", {}, "モデルごと（直近7日）"),
-      r.byModel.length ? usageTable("モデル", r.byModel) : h("p", { class: "muted small" }, "記録がありません"),
+      planLimitCard(r.rateLimits ?? null),
       h(
-        "p",
-        { class: "muted small" },
-        `このPCの Claude Code の記録（~/.claude/projects、${r.files} ファイル）から数えたトークン数です。合計＝入力＋出力＋キャッシュ作成＋キャッシュ読み。5時間枠は最初のやりとりの時刻から数えた推定です。プランの上限に対する割合は、ターミナルで /usage を打つと Claude Code 自身が出します。行を長押し（マウスなら重ねる）と内訳が出ます。`,
+        "details",
+        { class: "usage-details" },
+        h("summary", {}, "トークン数の内訳（くわしく見たいとき）"),
+        usageBlockCard(r),
+        h("h3", {}, "期間ごと"),
+        usageTable("期間", r.periods),
+        h("h3", {}, "日ごと（直近7日）"),
+        usageTable("日", [...r.daily].reverse(), dayOf),
+        h("h3", {}, "プロジェクトごと（直近7日）"),
+        r.byProject.length ? usageTable("プロジェクト", r.byProject) : h("p", { class: "muted small" }, "記録がありません"),
+        h("h3", {}, "モデルごと（直近7日）"),
+        r.byModel.length ? usageTable("モデル", r.byModel) : h("p", { class: "muted small" }, "記録がありません"),
+        h(
+          "p",
+          { class: "muted small" },
+          `このPCの Claude Code の記録（~/.claude/projects、${r.files} ファイル）から数えたトークン数です。合計＝入力＋出力＋キャッシュ作成＋キャッシュ読み（ほとんどはキャッシュ読みで、上限への効き方はトークン数とは一致しません）。ここの5時間枠は最初のやりとりの時刻から数えた推定です。行を長押し（マウスなら重ねる）と内訳が出ます。`,
+        ),
       ),
       h("div", { class: "actions" }, h("button", { onclick: () => void load() }, "更新")),
     );
