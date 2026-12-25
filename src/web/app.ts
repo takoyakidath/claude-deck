@@ -615,6 +615,22 @@ const KEYS2: { label: string; seq: string; cls?: string }[] = [
   { label: "Space", seq: " " },
 ];
 
+/**
+ * Makes a phone photo small enough to send quickly: at most 2000px on the long side, as JPEG.
+ * Small images and GIFs are sent as they are.
+ */
+async function shrinkImage(f: File): Promise<Blob> {
+  if (f.type === "image/gif" || (f.size < 1.5 * 1024 * 1024 && /^image\/(png|jpeg|webp)$/.test(f.type))) return f;
+  const bmp = await createImageBitmap(f);
+  const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * k);
+  c.height = Math.round(bmp.height * k);
+  c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close();
+  return await new Promise<Blob>((resolve, reject) => c.toBlob((b) => (b ? resolve(b) : reject(new Error("画像を読めませんでした"))), "image/jpeg", 0.85));
+}
+
 interface SlashCommandView {
   name: string;
   description: string;
@@ -1077,6 +1093,7 @@ function showTerminal(projectId: string): void {
         ),
         h("button", { onclick: go(() => void showUsage()) }, b ? `使用量（5時間枠 あと ${duration(b.left)}）` : "使用量"),
         h("button", { onclick: go(() => (location.hash = "#/browser")) }, "🌐 ブラウザ"),
+        h("button", { onclick: go(() => project && showChanges(project)) }, "変更（差分）"),
         h("button", { onclick: go(() => project && showHistory(project)) }, "履歴"),
         h("button", { class: "danger", onclick: go(() => project && confirmKill(project)) }, "終了"),
       ),
@@ -1149,7 +1166,47 @@ function showTerminal(projectId: string): void {
     });
   }
 
-  const skillBtn = h("button", { class: "sub", title: "Skill を選ぶ", onclick: () => project && showSkills(project, putInComposer) }, "Skill");
+  const sendNow = async (text: string) => {
+    if (!project) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(project.session)}/send`, { method: "POST", body: { text, enter: true } });
+      setScrolledBack(false);
+    } catch (e) {
+      handleError(e);
+    }
+  };
+  const skillBtn = h("button", { class: "sub", title: "Skill・定型文", onclick: () => project && showSkills(project, putInComposer, (t) => void sendNow(t)) }, "Skill");
+
+  // 📎: images from the phone go into the project (git-ignored) and are mentioned as @path.
+  const fileInput = h("input", { type: "file", accept: "image/*", multiple: true, class: "hidden" }) as HTMLInputElement;
+  fileInput.addEventListener("change", async () => {
+    const files = [...(fileInput.files ?? [])];
+    fileInput.value = "";
+    if (!project || !files.length) return;
+    toast(files.length > 1 ? `${files.length} 枚の画像を送っています…` : "画像を送っています…");
+    const paths: string[] = [];
+    for (const f of files) {
+      try {
+        const blob = await shrinkImage(f);
+        const res = await fetch(`/api/upload?id=${encodeURIComponent(project.id)}`, {
+          method: "POST",
+          headers: { "Content-Type": blob.type },
+          body: blob,
+          credentials: "same-origin",
+        });
+        const data = (await res.json()) as { path?: string; error?: string };
+        if (!res.ok || !data.path) throw new Error(data.error ?? "送れませんでした");
+        paths.push(data.path);
+      } catch (e) {
+        handleError(e);
+      }
+    }
+    if (!paths.length) return;
+    const add = paths.map((x) => `@${x}`).join(" ");
+    const cur = composer.value;
+    putInComposer(cur ? `${cur.replace(/\s*$/, "")} ${add} ` : `${add} `, "");
+  });
+  const attachBtn = h("button", { class: "sub attach", title: "画像を送る", onclick: () => fileInput.click() }, "📎");
 
   const view = h(
     "div",
@@ -1167,6 +1224,7 @@ function showTerminal(projectId: string): void {
       fontBtn(1, "A+"),
       directBtn,
       h("button", { class: "icon small wide-only", title: "ブラウザ", onclick: () => (location.hash = "#/browser") }, "🌐"),
+      h("button", { class: "icon small wide-only", title: "変更（git の差分）", onclick: () => project && showChanges(project) }, "差分"),
       h("button", { class: "icon small wide-only", title: "履歴", onclick: () => project && showHistory(project) }, "履歴"),
       h("button", { class: "icon small danger wide-only", title: "終了", onclick: () => project && confirmKill(project) }, "終了"),
       h("button", { class: "icon small narrow-only", title: "メニュー", onclick: showTerminalMenu }, "⋯"),
@@ -1179,6 +1237,8 @@ function showTerminal(projectId: string): void {
       "div",
       { class: "composer" },
       skillBtn,
+      attachBtn,
+      fileInput,
       composer,
       h("button", { class: "primary", onclick: () => sendText(true) }, "送信"),
       h("button", { class: "sub", title: "Enter を押さずに貼るだけ", onclick: () => sendText(false) }, "貼る"),
@@ -1326,7 +1386,126 @@ function codexSection(state: CodexPluginState, pick: (text: string, hint: string
   );
 }
 
-async function showSkills(p: ProjectView, put: (text: string, hint: string) => void): Promise<void> {
+/** Phrases sent with one tap, shared by every device; "編集" changes the list (one per line). */
+async function templateSection(sendNow: (text: string) => void): Promise<HTMLElement> {
+  let list: string[] = [];
+  try {
+    list = (await api<{ templates: string[] }>("/api/templates")).templates;
+  } catch {
+    /* the section still lets you add some */
+  }
+  const box = h("div", { class: "templates" });
+  const render = () => {
+    box.replaceChildren(
+      h(
+        "div",
+        { class: "template-head" },
+        h("h3", {}, "定型文"),
+        h("button", { class: "sub small", onclick: edit }, "編集"),
+      ),
+      list.length
+        ? h("div", { class: "template-chips" }, ...list.map((t) => h("button", { class: "chip", title: t, onclick: () => sendNow(t) }, t.length > 30 ? `${t.slice(0, 30)}…` : t)))
+        : h("p", { class: "muted small" }, "まだありません。「編集」で足せます。"),
+    );
+  };
+  function edit(): void {
+    const area = h("textarea", { rows: "6", class: "template-edit" }) as HTMLTextAreaElement;
+    area.value = list.join("\n");
+    box.replaceChildren(
+      h("h3", {}, "定型文（1行に1つ）"),
+      area,
+      h(
+        "div",
+        { class: "actions" },
+        h("button", { onclick: render }, "やめる"),
+        h(
+          "button",
+          {
+            class: "primary",
+            onclick: async () => {
+              try {
+                list = (await api<{ templates: string[] }>("/api/templates", { method: "PUT", body: { templates: area.value.split("\n") } })).templates;
+                render();
+              } catch (e) {
+                handleError(e);
+              }
+            },
+          },
+          "保存",
+        ),
+      ),
+    );
+    area.focus();
+  }
+  render();
+  return box;
+}
+
+/** The project's uncommitted changes (git), one file per row; tap a row for its diff. */
+async function showChanges(p: ProjectView): Promise<void> {
+  interface ChangedFile {
+    path: string;
+    status: string;
+    added: number;
+    removed: number;
+    diff: string;
+  }
+  const body = h("div", { class: "changes" }, h("p", { class: "muted" }, "読み込み中…"));
+  const s = sheet(`変更 · ${p.repo}`, body);
+  const label = (st: string) =>
+    st === "??" ? ["新規", "new"] : st.includes("D") ? ["削除", "del"] : st.includes("A") ? ["追加", "new"] : st.includes("R") ? ["名前変更", "mod"] : ["変更", "mod"];
+  async function load(): Promise<void> {
+    let r: { git: boolean; branch: string; files: ChangedFile[]; truncated: boolean };
+    try {
+      r = await api(`/api/changes?id=${encodeURIComponent(p.id)}`);
+    } catch (e) {
+      s.close();
+      handleError(e);
+      return;
+    }
+    if (!r.git) return void body.replaceChildren(h("p", { class: "muted" }, "このフォルダは git のリポジトリではありません。"));
+    const sum = r.files.reduce((a, f) => [a[0] + f.added, a[1] + f.removed], [0, 0]);
+    body.replaceChildren(
+      h(
+        "p",
+        { class: "muted small" },
+        r.files.length ? `${r.branch || "（ブランチなし）"} · ${r.files.length} ファイル · ` : `${r.branch || "（ブランチなし）"} · コミットしていない変更はありません`,
+        ...(r.files.length ? [h("span", { class: "add" }, `+${sum[0]}`), " ", h("span", { class: "del" }, `−${sum[1]}`)] : []),
+      ),
+      ...r.files.map((f) => {
+        const [text, cls] = label(f.status);
+        const pre = h("pre", { class: "diff hidden" });
+        const row = h(
+          "button",
+          {
+            class: "change-row",
+            onclick: () => {
+              if (!pre.childElementCount) pre.replaceChildren(...diffLines(f.diff));
+              pre.classList.toggle("hidden");
+            },
+          },
+          h("span", { class: `change-kind ${cls}` }, text),
+          h("span", { class: "change-path" }, f.path),
+          h("span", { class: "change-num" }, h("span", { class: "add" }, `+${f.added}`), " ", h("span", { class: "del" }, `−${f.removed}`)),
+        );
+        return h("div", {}, row, pre);
+      }),
+      ...(r.truncated ? [h("p", { class: "muted small" }, "大きすぎる分は省きました。全部はターミナルで git diff を見てください。")] : []),
+      h("div", { class: "actions" }, h("button", { onclick: () => void load() }, "更新")),
+    );
+  }
+  await load();
+}
+
+function diffLines(diff: string): HTMLElement[] {
+  if (!diff) return [h("span", { class: "muted" }, "（中身は出せません：バイナリか大きすぎるファイル）")];
+  return diff.split("\n").map((l) => {
+    const cls = l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "";
+    return h("span", { class: `dl ${cls}` }, l || " ");
+  });
+}
+
+async function showSkills(p: ProjectView, put: (text: string, hint: string) => void, sendNow: (text: string) => void): Promise<void> {
   let skills: SkillView[];
   let codexPlugin: CodexPluginState = "unknown";
   try {
@@ -1357,13 +1536,17 @@ async function showSkills(p: ProjectView, put: (text: string, hint: string) => v
     for (const r of rows) r.row.classList.toggle("hidden", q !== "" && !r.text.includes(q));
   });
   const s = sheet(
-    "Skill",
+    "Skill・定型文",
+    await templateSection((t) => {
+      s.close();
+      sendNow(t);
+    }),
     codexSection(codexPlugin, pick),
     skills.length > 8 ? filter : h("span"),
     skills.length
       ? h("div", { class: "skills" }, ...rows.map((r) => r.row))
       : h("p", { class: "muted" }, "~/.claude/skills と、このプロジェクトの .claude/skills に Skill がありません。"),
-    h("p", { class: "muted small" }, "選ぶと入力欄に入ります。送信は自分で押してください。Codex 以外のプラグインの Skill と組み込みのコマンドはここに出ません。ターミナルで / を打つと Claude Code 自身の一覧が出ます。"),
+    h("p", { class: "muted small" }, "定型文はタップですぐ送ります。Skill は選ぶと入力欄に入るので、送信は自分で押してください。入力欄に / と打つと、プラグインや組み込みのコマンドも候補に出ます。"),
     h(
       "div",
       { class: "actions" },

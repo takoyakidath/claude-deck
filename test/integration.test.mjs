@@ -467,3 +467,44 @@ test("clone suggests GitHub repositories: own first, then organizations', markin
   );
   assert.equal((await req("/api/repos/suggest", { auth: false })).status, 401);
 });
+
+test("images from the phone go into the project, ignored by git; changes and canned phrases", async () => {
+  const proj = path.join(ghq, "github.com", "me", "imgs");
+  fs.mkdirSync(proj, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: proj });
+  fs.writeFileSync(path.join(proj, "a.txt"), "one\ntwo\n");
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "add", "."], { cwd: proj });
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], { cwd: proj });
+
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+  const up = await fetch(`${base}/api/upload?id=github.com/me/imgs`, { method: "POST", headers: { Cookie: cookie, Origin: base, "Content-Type": "image/png" }, body: png });
+  const { path: rel } = await up.json();
+  assert.match(rel, /^\.claude-deck-uploads\/\d{8}-\d{6}-[0-9a-f]{6}\.png$/);
+  assert.deepEqual(fs.readFileSync(path.join(proj, rel)), png);
+  assert.match(fs.readFileSync(path.join(proj, ".git", "info", "exclude"), "utf8"), /^\/\.claude-deck-uploads\/$/m);
+  const bad = await fetch(`${base}/api/upload?id=github.com/me/imgs`, { method: "POST", headers: { Cookie: cookie, Origin: base, "Content-Type": "text/html" }, body: "<b>" });
+  assert.equal(bad.status, 400);
+  const noOrigin = await fetch(`${base}/api/upload?id=github.com/me/imgs`, { method: "POST", headers: { Cookie: cookie, "Content-Type": "image/png" }, body: png });
+  assert.equal(noOrigin.status, 403);
+  assert.equal((await fetch(`${base}/api/upload?id=../../x`, { method: "POST", headers: { Cookie: cookie, Origin: base, "Content-Type": "image/png" }, body: png })).status, 404);
+
+  // changes: the upload folder is not listed; an edit and a new file are
+  fs.writeFileSync(path.join(proj, "a.txt"), "one\nTWO\n");
+  fs.writeFileSync(path.join(proj, "new.md"), "hello\n");
+  const ch = (await req("/api/changes?id=github.com/me/imgs")).data;
+  assert.equal(ch.git, true);
+  const by = Object.fromEntries(ch.files.map((f) => [f.path, f]));
+  assert.deepEqual(Object.keys(by).sort(), ["a.txt", "new.md"]);
+  assert.equal(by["a.txt"].added, 1);
+  assert.equal(by["a.txt"].removed, 1);
+  assert.match(by["a.txt"].diff, /^-two$/m);
+  assert.match(by["a.txt"].diff, /^\+TWO$/m);
+  assert.equal(by["new.md"].status, "??");
+  assert.equal(by["new.md"].diff, "+hello");
+
+  // canned phrases: defaults, then saved and cleaned
+  assert.ok((await req("/api/templates")).data.templates.includes("続けて"));
+  const put = await req("/api/templates", { method: "PUT", body: { templates: [" a ", "", 3, "b"] } });
+  assert.deepEqual(put.data.templates, ["a", "b"]);
+  assert.deepEqual((await req("/api/templates")).data.templates, ["a", "b"]);
+});
