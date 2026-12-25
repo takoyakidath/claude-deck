@@ -29,6 +29,8 @@ import {
 import { PushService, type PushPayload } from "./push.ts";
 import { codexPluginState, listSkills, listSlashCommands } from "./skills.ts";
 import { matchFiles, projectFiles } from "./files.ts";
+import { repoSuggestions } from "./repos.ts";
+import { MAX_UPLOAD, cleanTemplates, loadTemplates, projectChanges, saveTemplates, saveUpload, uploadExt } from "./workspace.ts";
 import { loadRateLimits, type RateLimits } from "./ratelimits.ts";
 import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
@@ -302,6 +304,22 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       ...headers,
     });
     res.end(data);
+  }
+
+  function readRaw(req: http.IncomingMessage, limit: number): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      let size = 0;
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > limit) {
+          reject(new UserError("大きすぎます"));
+          req.destroy();
+        } else chunks.push(c);
+      });
+      req.on("end", () => resolve(Buffer.concat(chunks)));
+      req.on("error", reject);
+    });
   }
 
   function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -619,6 +637,35 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       return send(res, 200, { skills: listSkills(proj.path), codexPlugin: codexPluginState() });
     }
 
+    if (p === "/api/upload" && method === "POST") {
+      const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
+      if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
+      const ext = uploadExt(String(req.headers["content-type"] ?? ""));
+      if (!ext) return send(res, 400, { error: "送れるのは PNG・JPEG・WebP・GIF の画像だけです" });
+      const data = await readRaw(req, MAX_UPLOAD);
+      if (data.length === 0) return send(res, 400, { error: "画像が空です" });
+      return send(res, 200, { path: saveUpload(proj.path, ext, data) });
+    }
+    if (p === "/api/changes" && method === "GET") {
+      const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
+      if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
+      return send(res, 200, await projectChanges(proj.path));
+    }
+    if (p === "/api/templates" && method === "GET") {
+      return send(res, 200, { templates: loadTemplates(cfg.dataDir) });
+    }
+    if (p === "/api/templates" && method === "PUT") {
+      const body = await readJson(req);
+      if (!Array.isArray(body.templates)) throw new UserError("templates は文字列の配列にしてください");
+      const list = cleanTemplates(body.templates);
+      saveTemplates(cfg.dataDir, list);
+      return send(res, 200, { templates: list });
+    }
+    if (p === "/api/repos/suggest" && method === "GET") {
+      const r = await repoSuggestions(Date.now(), url.searchParams.get("refresh") === "1");
+      const cloned = new Set(scanProjects(cfg.ghqRoot).map((x) => `${x.owner}/${x.repo}`.toLowerCase()));
+      return send(res, 200, { repos: r.repos.map((x) => ({ ...x, cloned: cloned.has(x.name.toLowerCase()) })), error: r.error });
+    }
     if (p === "/api/complete/slash" && method === "GET") {
       const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
       if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });
