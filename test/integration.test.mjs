@@ -38,8 +38,23 @@ done
   { mode: 0o755 },
 );
 
+// Fake gh: own repositories, one organization and its repositories.
+fs.writeFileSync(
+  path.join(tmp, "bin", "gh"),
+  `#!/bin/bash
+case "$*" in
+  "api user/orgs --jq .[].login") echo team ;;
+  "repo list team "*) echo '[{"nameWithOwner":"team/shared","description":"org repo","pushedAt":"2026-12-25T00:00:00Z","isPrivate":true}]' ;;
+  "repo list --limit "*) echo '[{"nameWithOwner":"me/old","description":"","pushedAt":"2026-01-01T00:00:00Z","isPrivate":false},{"nameWithOwner":"me/have","description":"cloned already","pushedAt":"2026-06-01T00:00:00Z","isPrivate":false},{"nameWithOwner":"bad name!","pushedAt":"2026-01-01T00:00:00Z"}]' ;;
+  *) exit 1 ;;
+esac
+`,
+  { mode: 0o755 },
+);
+
 const env = {
   ...process.env,
+  PATH: `${path.join(tmp, "bin")}:${process.env.PATH}`,
   CLAUDE_DECK_DATA_DIR: dataDir,
   CLAUDE_DECK_GHQ_ROOT: ghq,
   CLAUDE_DECK_TMUX_SOCKET: socket,
@@ -436,4 +451,19 @@ test("install-hooks leaves the user's own status line alone", () => {
   run(["uninstall-hooks"]);
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile, "utf8")), mine);
   fs.rmSync(settingsFile);
+});
+
+test("clone suggests GitHub repositories: own first, then organizations', marking cloned ones", async () => {
+  fs.mkdirSync(path.join(ghq, "github.com", "me", "have"), { recursive: true });
+  const r = await req("/api/repos/suggest");
+  assert.equal(r.status, 200);
+  assert.deepEqual(
+    r.data.repos.map((x) => [x.name, x.cloned, x.private]),
+    [
+      ["me/have", true, false],
+      ["me/old", false, false],
+      ["team/shared", false, true],
+    ],
+  );
+  assert.equal((await req("/api/repos/suggest", { auth: false })).status, 401);
 });

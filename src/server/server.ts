@@ -29,6 +29,7 @@ import {
 import { PushService, type PushPayload } from "./push.ts";
 import { codexPluginState, listSkills, listSlashCommands } from "./skills.ts";
 import { matchFiles, projectFiles } from "./files.ts";
+import { repoSuggestions } from "./repos.ts";
 import { loadRateLimits, type RateLimits } from "./ratelimits.ts";
 import { usageReport, usageSummary, type UsageSummary } from "./usage.ts";
 import { BrowserService, relayTab, safeUrl } from "./browser.ts";
@@ -619,6 +620,11 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       return send(res, 200, { skills: listSkills(proj.path), codexPlugin: codexPluginState() });
     }
 
+    if (p === "/api/repos/suggest" && method === "GET") {
+      const r = await repoSuggestions(Date.now(), url.searchParams.get("refresh") === "1");
+      const cloned = new Set(scanProjects(cfg.ghqRoot).map((x) => `${x.owner}/${x.repo}`.toLowerCase()));
+      return send(res, 200, { repos: r.repos.map((x) => ({ ...x, cloned: cloned.has(x.name.toLowerCase()) })), error: r.error });
+    }
     if (p === "/api/complete/slash" && method === "GET") {
       const proj = projectFromId(cfg.ghqRoot, url.searchParams.get("id") ?? "");
       if (!proj) return send(res, 404, { error: "プロジェクトが見つかりません" });

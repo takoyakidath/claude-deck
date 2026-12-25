@@ -503,7 +503,55 @@ async function openProject(p: ProjectView): Promise<void> {
   render();
 }
 
+interface RepoSuggestionView {
+  name: string;
+  description: string;
+  pushedAt: number;
+  private: boolean;
+  cloned: boolean;
+}
+
 function showNewSheet(): void {
+  // GitHub repositories to pick for clone: own and organizations', newest push first.
+  const repoList = h("div", { class: "repo-list" }, h("p", { class: "muted small" }, "GitHub のリポジトリを読み込み中…"));
+  let repos: RepoSuggestionView[] = [];
+  const loadRepos = async (refresh = false) => {
+    try {
+      const r = await api<{ repos: RepoSuggestionView[]; error?: string }>(`/api/repos/suggest${refresh ? "?refresh=1" : ""}`);
+      repos = r.repos;
+      if (r.error && !repos.length) return void repoList.replaceChildren(h("p", { class: "muted small" }, r.error));
+      renderRepos();
+    } catch {
+      repoList.replaceChildren();
+    }
+  };
+  function renderRepos(): void {
+    const q = url.value.trim().toLowerCase().replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "");
+    const hits = repos.filter((r) => !q || r.name.toLowerCase().includes(q)).slice(0, 30);
+    repoList.replaceChildren(
+      ...hits.map((r) =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: `repo-row${r.cloned ? " cloned" : ""}`,
+            onclick: () => {
+              if (r.cloned) {
+                s.close();
+                location.hash = `#/p/${encodeURIComponent(`github.com/${r.name}`)}`;
+              } else void submit({ kind: "clone", url: r.name });
+            },
+          },
+          h("span", { class: "repo-name" }, (r.private ? "🔒 " : "") + r.name),
+          h("span", { class: "repo-meta muted small" }, r.cloned ? "取得済み・開く" : r.pushedAt ? timeAgo(r.pushedAt) : ""),
+          ...(r.description ? [h("span", { class: "repo-desc muted small" }, r.description)] : []),
+        ),
+      ),
+      ...(hits.length ? [] : [h("p", { class: "muted small" }, q ? "一致する候補はありません。URL のまま clone できます。" : "候補がありません。")]),
+      h("button", { type: "button", class: "sub small", onclick: () => void loadRepos(true) }, "候補を読み直す"),
+    );
+  }
+
   const owner = h("input", { value: me?.defaultOwner ?? "", placeholder: "owner" });
   const repo = h("input", { placeholder: "リポジトリ名" });
   const gitInit = h("input", { type: "checkbox", checked: true });
@@ -535,12 +583,14 @@ function showNewSheet(): void {
       "form",
       { class: "form", onsubmit: (e: Event) => (e.preventDefault(), submit({ kind: "clone", url: url.value.trim() })) },
       h("h3", {}, "clone"),
-      h("label", {}, "URL", url),
+      h("label", {}, "URL（下の候補からも選べます）", url),
+      repoList,
       h("button", { type: "submit", class: "primary" }, "clone して開く"),
     ),
     busy,
   );
-  repo.focus();
+  url.addEventListener("input", renderRepos);
+  void loadRepos();
 }
 
 // ---------- terminal ----------

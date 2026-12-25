@@ -1053,3 +1053,33 @@ header .spacer {
   padding: 8px 0;
   color: var(--muted);
 }
+
+/* ---- GitHub repository candidates for clone ---- */
+.repo-list {
+  display: grid;
+  gap: 4px;
+  max-height: 40dvh;
+  overflow-y: auto;
+}
+.repo-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 8px;
+  text-align: left;
+  padding: 8px 10px;
+}
+.repo-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-desc {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-row.cloned .repo-meta {
+  color: var(--accent, #4ea1ff);
+}
