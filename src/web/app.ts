@@ -1,3 +1,4 @@
+import { splitBlocks } from "./blocks.ts";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -1362,15 +1363,85 @@ function showTerminal(projectId: string): void {
   }, handleError);
 }
 
+interface ConversationView {
+  items: { role: "user" | "claude" | "tool"; at: number; text: string; name?: string; result?: string }[];
+  before: number | null;
+  file: string;
+}
+
+function copyButton(text: string, label = "コピー"): HTMLElement {
+  return h(
+    "button",
+    { class: "small", onclick: () => void navigator.clipboard?.writeText(text).then(() => toast("コピーしました"), () => toast("コピーできませんでした", "error")) },
+    label,
+  );
+}
+
+/** Wraps instead of cutting or scrolling sideways; copying gives the original lines. */
+function codeBlock(text: string, label: string): HTMLElement {
+  return h("div", { class: "code-block" }, h("div", { class: "code-head" }, h("span", { class: "muted small" }, label), copyButton(text)), h("pre", {}, text));
+}
+
+function conversationItem(i: ConversationView["items"][number]): HTMLElement {
+  if (i.role === "tool") {
+    const first = i.text.trim().split("\n")[0];
+    const box = h("details", { class: "talk-tool" }, h("summary", {}, `${i.name ?? ""} ${first === "{" ? "" : first}`));
+    // Filled when opened: long outputs would make the whole view slow.
+    box.addEventListener("toggle", () => {
+      if (box.childElementCount > 1) return;
+      if (i.text) box.append(codeBlock(i.text, "実行した内容"));
+      if (i.result) box.append(codeBlock(i.result, "結果"));
+    });
+    return box;
+  }
+  return h(
+    "div",
+    { class: `talk ${i.role}` },
+    h("div", { class: "muted small" }, `${i.role === "user" ? "あなた" : "Claude"}${i.at ? ` ${new Date(i.at).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : ""}`),
+    ...splitBlocks(i.text).map((b) => (b.code ? codeBlock(b.text, b.lang || "コード") : h("p", {}, b.text))),
+  );
+}
+
+/** The whole conversation from Claude Code's own record; the terminal's text when there is none (Codex). */
 async function showHistory(p: ProjectView): Promise<void> {
+  const base = `/api/sessions/${encodeURIComponent(p.session)}`;
+  try {
+    let page = await api<ConversationView>(`${base}/conversation`);
+    if (!page.items.length) return await showScreenText(p);
+    const list = h("div", { class: "talks" }, ...page.items.map(conversationItem));
+    const more = h("button", { class: "sub" }, "もっと前を読む");
+    more.hidden = page.before === null;
+    more.addEventListener("click", async () => {
+      more.disabled = true;
+      try {
+        page = await api<ConversationView>(`${base}/conversation?file=${encodeURIComponent(page.file)}&before=${page.before}`);
+        const fromBottom = scroller.scrollHeight - scroller.scrollTop;
+        list.prepend(...page.items.map(conversationItem));
+        scroller.scrollTop = scroller.scrollHeight - fromBottom;
+        more.hidden = page.before === null;
+      } catch (e) {
+        handleError(e);
+      }
+      more.disabled = false;
+    });
+    const s = sheet(
+      `${p.repo} の履歴`,
+      h("div", { class: "actions" }, h("button", { onclick: () => (s.close(), void showScreenText(p)) }, "ターミナルの画面を見る")),
+      more,
+      list,
+    );
+    const scroller = s.el.querySelector<HTMLElement>(".sheet")!;
+    scroller.scrollTop = scroller.scrollHeight;
+  } catch (e) {
+    handleError(e);
+  }
+}
+
+async function showScreenText(p: ProjectView): Promise<void> {
   try {
     const text = await api<string>(`/api/sessions/${encodeURIComponent(p.session)}/history?lines=3000`);
     const pre = h("pre", { class: "history" }, text.replace(/\s+$/, ""));
-    sheet(
-      `${p.repo} の履歴`,
-      h("div", { class: "actions" }, h("button", { onclick: () => navigator.clipboard?.writeText(text).then(() => toast("コピーしました"), () => toast("コピーできませんでした", "error")) }, "全部コピー")),
-      pre,
-    );
+    sheet(`${p.repo} の画面`, h("div", { class: "actions" }, copyButton(text, "全部コピー")), pre);
     pre.scrollTop = pre.scrollHeight;
   } catch (e) {
     handleError(e);

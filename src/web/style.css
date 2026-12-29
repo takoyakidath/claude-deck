@@ -1184,3 +1184,63 @@ header .spacer {
 .composer input[type="file"] {
   display: none;
 }
+
+/* ---- conversation history ---- */
+.talks {
+  display: grid;
+  gap: 14px;
+  margin-top: 12px;
+}
+.talks > * {
+  min-width: 0;
+}
+.talk p {
+  margin: 4px 0 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.talk,
+.talk-tool {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.talk.user {
+  padding: 8px 12px;
+  background: var(--panel2);
+  border-radius: 8px;
+}
+.talk-tool summary {
+  min-height: 36px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 36px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.talk-tool[open] summary {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.code-block {
+  margin: 6px 0 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 4px 4px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.code-block pre {
+  margin: 0;
+  padding: 10px;
+  font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
