@@ -103,6 +103,41 @@ export async function createEmptyProject(
   return projectFromId(root, `${host}/${owner}/${repo}`)!;
 }
 
+export const PLAN_FILE = "KIKAKU.md";
+const MAX_PLAN = 100_000;
+
+/**
+ * A new project from a plan: folder, git (main), the plan as KIKAKU.md and, when asked, a private
+ * GitHub repository as origin (gh CLI, nothing is pushed). When a step fails, the folder made here
+ * is removed again, so the same name can be retried.
+ */
+export async function createProjectFromPlan(
+  root: string,
+  owner: string,
+  repo: string,
+  plan: string,
+  github: boolean,
+): Promise<Project> {
+  if (!plan.trim()) throw new UserError("企画書が空です");
+  if (plan.length > MAX_PLAN) throw new UserError("企画書が長すぎます");
+  // gh would read a leading "-" as an option.
+  if (owner.startsWith("-") || repo.startsWith("-")) throw new UserError("名前の先頭に - は使えません");
+  const proj = await createEmptyProject(root, "github.com", owner, repo, false);
+  try {
+    await run("git", ["init", "-q", "-b", "main"], proj.path, 30_000);
+    fs.writeFileSync(path.join(proj.path, PLAN_FILE), plan.trimEnd() + "\n");
+    if (github) {
+      await run("gh", ["repo", "create", `${owner}/${repo}`, "--private", "--source", ".", "--remote", "origin"], proj.path, 60_000).catch((e) => {
+        throw new UserError(`GitHub のリポジトリを作れませんでした（${(e as Error).message}）`);
+      });
+    }
+  } catch (e) {
+    fs.rmSync(proj.path, { recursive: true, force: true });
+    throw e;
+  }
+  return proj;
+}
+
 export interface ParsedRepoUrl {
   url: string;
   host: string;

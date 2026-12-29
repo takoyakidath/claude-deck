@@ -20,6 +20,8 @@ import { isLoopback, type Config } from "./config.ts";
 import {
   UserError,
   cloneProject,
+  createProjectFromPlan,
+  PLAN_FILE,
   createEmptyProject,
   hasClaudeHistory,
   projectFromId,
@@ -373,7 +375,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   }
 
   /** agent: what to start when there is no session yet (an existing session is kept as it is). */
-  async function ensureSession(p: Project, mode: "continue" | "new", agent: Agent = "claude"): Promise<string> {
+  async function ensureSession(p: Project, mode: "continue" | "new", agent: Agent = "claude", prompt?: string): Promise<string> {
     const name = sessionNameFor(p.host, p.owner, p.repo, p.path);
     if (!(await tmux.hasSession(name))) {
       const cmd =
@@ -384,11 +386,14 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
           : mode === "continue"
             ? `${cfg.claudeCommand} --continue`
             : cfg.claudeCommand;
+      // The first prompt is an argument, not typed in later: it waits behind Claude Code's
+      // "do you trust this folder" screen instead of answering it.
+      const quoted = prompt ? ` '${prompt.replace(/'/g, `'\\''`)}'` : "";
       await tmux.newSession({
         name,
         dir: p.path,
         env: { CLAUDE_DECK_SESSION: name, CLAUDE_DECK_URL: baseUrl },
-        startCommand: cmd,
+        startCommand: cmd + quoted,
       });
       log(`started session ${name} (${agent}, ${mode})`);
       store.markOpened(p.id, name, Date.now(), agent);
@@ -568,7 +573,18 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
     if (p === "/api/projects" && method === "POST") {
       const body = await readJson(req);
       let proj: Project;
-      if (body.kind === "empty") {
+      let prompt: string | undefined;
+      if (body.kind === "plan") {
+        proj = await createProjectFromPlan(
+          cfg.ghqRoot,
+          String(body.owner ?? cfg.defaultOwner),
+          String(body.repo ?? ""),
+          String(body.plan ?? ""),
+          body.github === true,
+        );
+        // Fixed text: the plan itself never reaches the shell.
+        prompt = `${PLAN_FILE} がこのリポジトリの企画書です。読んで、わからないところがあれば先に聞いてから、作り始めてください。`;
+      } else if (body.kind === "empty") {
         proj = await createEmptyProject(
           cfg.ghqRoot,
           String(body.host ?? cfg.defaultHost),
@@ -579,10 +595,10 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       } else if (body.kind === "clone") {
         proj = await cloneProject(cfg.ghqRoot, String(body.url ?? ""));
       } else {
-        throw new UserError("kind は empty か clone です");
+        throw new UserError("kind は empty か clone か plan です");
       }
       log(`created project ${proj.id}`);
-      const session = await ensureSession(proj, "new");
+      const session = await ensureSession(proj, "new", "claude", prompt);
       return send(res, 200, { project: projectView(proj), session });
     }
 

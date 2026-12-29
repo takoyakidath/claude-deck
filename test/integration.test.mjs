@@ -46,6 +46,8 @@ case "$*" in
   "api user/orgs --jq .[].login") echo team ;;
   "repo list team "*) echo '[{"nameWithOwner":"team/shared","description":"org repo","pushedAt":"2026-12-25T00:00:00Z","isPrivate":true}]' ;;
   "repo list --limit "*) echo '[{"nameWithOwner":"me/old","description":"","pushedAt":"2026-01-01T00:00:00Z","isPrivate":false},{"nameWithOwner":"me/have","description":"cloned already","pushedAt":"2026-06-01T00:00:00Z","isPrivate":false},{"nameWithOwner":"bad name!","pushedAt":"2026-01-01T00:00:00Z"}]' ;;
+  "repo create tester/taken "*) echo "Name already exists on this account" >&2; exit 1 ;;
+  "repo create tester/from-plan --private --source . --remote origin") git remote add origin https://github.com/tester/from-plan.git ;;
   *) exit 1 ;;
 esac
 `,
@@ -187,6 +189,29 @@ test("create an empty project starts a tmux session running claude", async () =>
 test("bad names and duplicates are refused", async () => {
   assert.equal((await req("/api/projects", { method: "POST", body: { kind: "empty", owner: "tester", repo: "../x" } })).status, 400);
   assert.equal((await req("/api/projects", { method: "POST", body: { kind: "empty", owner: "tester", repo: "demo" } })).status, 400);
+});
+
+test("start from a plan: folder, KIKAKU.md, origin and claude's first prompt; a failure leaves nothing", async () => {
+  const start = (body) => req("/api/projects", { method: "POST", body: { kind: "plan", owner: "tester", github: true, ...body } });
+  const dir = (repo) => path.join(ghq, "github.com", "tester", repo);
+  assert.equal((await start({ repo: "from-plan", plan: "  " })).status, 400);
+  assert.equal((await start({ repo: "--public", plan: "x" })).status, 400);
+  const taken = await start({ repo: "taken", plan: "x" });
+  assert.equal(taken.status, 400);
+  assert.match(taken.data.error, /already exists/);
+  assert.equal(fs.existsSync(dir("taken")), false);
+
+  const plan = "# 企画 $(touch pwned) 'quote'";
+  const r = await start({ repo: "from-plan", plan });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(fs.readFileSync(path.join(dir("from-plan"), "KIKAKU.md"), "utf8"), plan + "\n");
+  assert.equal(execFileSync("git", ["remote", "get-url", "origin"], { cwd: dir("from-plan"), encoding: "utf8" }).trim(), "https://github.com/tester/from-plan.git");
+  await waitFor(async () => {
+    const t = (await req(`/api/sessions/${r.data.session}/history`)).data;
+    return /args=KIKAKU\.md がこの/.test(typeof t === "string" ? t : JSON.stringify(t));
+  }, "the first prompt");
+  assert.equal(fs.existsSync(path.join(dir("from-plan"), "pwned")), false);
+  assert.equal((await req(`/api/sessions/${r.data.session}`, { method: "DELETE", body: { confirm: r.data.session } })).status, 200);
 });
 
 test("an open approval prompt stays known while other tools finish", async () => {
