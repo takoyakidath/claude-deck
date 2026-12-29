@@ -593,6 +593,52 @@ function showNewSheet(): void {
   void loadRepos();
 }
 
+/**
+ * "#/start?repo=…&plan=…": opened from the idea-manager site. Only fills in the form; nothing is
+ * made until the button is pressed, because any page can link here.
+ */
+function showStart(params: URLSearchParams): void {
+  const owner = h("input", { value: me?.defaultOwner ?? "", required: true, autocapitalize: "off" });
+  const repo = h("input", { value: params.get("repo") ?? "", required: true, autocapitalize: "off" });
+  const plan = h("textarea", { rows: "12", required: true });
+  plan.value = params.get("plan") ?? "";
+  const github = h("input", { type: "checkbox", checked: true });
+  const button = h("button", { type: "submit", class: "primary" }, "作り始める");
+  const note = h("p", { class: "muted small" }, "企画書を KIKAKU.md として置き、Claude に読ませて始めます。まだ push はしません。");
+  const s = sheet(
+    "企画から作り始める",
+    h(
+      "form",
+      {
+        class: "form",
+        onsubmit: async (e: Event) => {
+          e.preventDefault();
+          button.disabled = true;
+          button.textContent = "作成中…";
+          try {
+            const r = await api<{ project: ProjectView }>("/api/projects", {
+              method: "POST",
+              body: { kind: "plan", owner: owner.value.trim(), repo: repo.value.trim(), plan: plan.value, github: github.checked },
+            });
+            s.close();
+            location.hash = `#/p/${encodeURIComponent(r.project.id)}`;
+          } catch (ex) {
+            button.disabled = false;
+            button.textContent = "作り始める";
+            handleError(ex);
+          }
+        },
+      },
+      h("label", {}, "owner", owner),
+      h("label", {}, "リポジトリ名", repo),
+      h("label", { class: "check" }, github, "GitHub に非公開リポジトリも作る"),
+      h("label", {}, "企画書（内容を確かめてください）", plan),
+      note,
+      button,
+    ),
+  );
+}
+
 // ---------- terminal ----------
 const KEYS: { label: string; seq: string; cls?: string }[] = [
   { label: "Esc", seq: "\x1b" },
@@ -2340,7 +2386,13 @@ async function showBrowser(targetId: string): Promise<void> {
 function route(): void {
   const m = location.hash.match(/^#\/p\/(.+)$/);
   const b = location.hash.match(/^#\/browser(?:\/([A-Za-z0-9]+))?$/);
-  if (m) showTerminal(decodeURIComponent(m[1]));
+  const start = location.hash.match(/^#\/start\?(.*)$/s);
+  if (start) {
+    // Out of the address bar, so a reload does not open the form again.
+    history.replaceState(null, "", "#/");
+    showList();
+    showStart(new URLSearchParams(start[1]));
+  } else if (m) showTerminal(decodeURIComponent(m[1]));
   else if (b) void showBrowser(b[1] ?? "");
   else showList();
 }
