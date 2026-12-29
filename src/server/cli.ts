@@ -6,6 +6,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { authPaths, loadSecrets, setPassword } from "./auth.ts";
 import { loadConfig } from "./config.ts";
+import { parseConnectCode, saveProgressTarget } from "./progress.ts";
 import { startServer } from "./server.ts";
 import { findChromium } from "./browser.ts";
 import { wslExposure } from "./wsl.ts";
@@ -25,6 +26,7 @@ const USAGE = `claude-deck <command>
   install-service    systemd ユーザーサービスのファイルを書き出す
   set-tunnel-token   Cloudflare Tunnel のトークンを保存する（権限 600。--stdin で標準入力から1行）
   install-tunnel-service  cloudflared を systemd ユーザーサービスにするファイルを書き出す
+  connect-ideas      企画サイト（idea-manager）に進み具合を送る（--stdin で接続コードを1行、--off でやめる）
   doctor             必要なものがそろっているか確かめる
 `;
 
@@ -45,6 +47,8 @@ async function main(argv: string[]): Promise<number> {
       return setTunnelTokenCmd(rest.includes("--stdin"));
     case "install-tunnel-service":
       return installTunnelService();
+    case "connect-ideas":
+      return connectIdeasCmd(rest);
     case "doctor":
       return doctor();
     default:
@@ -259,6 +263,35 @@ WantedBy=default.target
 /** The Cloudflare Tunnel token lives here, as TUNNEL_TOKEN=..., readable only by this user. */
 function tunnelEnvPath(dataDir: string): string {
   return path.join(dataDir, "cloudflared.env");
+}
+
+async function connectIdeasCmd(args: string[]): Promise<number> {
+  const { dataDir } = loadConfig();
+  const restart = "動いている claude-deck は、起動し直すと切り替わります。";
+  if (args.includes("--off")) {
+    saveProgressTarget(dataDir, null);
+    console.log(`企画サイトへの送信をやめました。${restart}`);
+    return 0;
+  }
+  let code: string;
+  if (args.includes("--stdin")) {
+    const chunks: Buffer[] = [];
+    for await (const c of process.stdin) chunks.push(c as Buffer);
+    code = Buffer.concat(chunks).toString("utf8").split("\n")[0];
+  } else if (process.stdin.isTTY) {
+    code = await ask("企画サイトの「設定」で出した接続コード: ", true);
+  } else {
+    console.error("端末から実行するか、--stdin を付けてください");
+    return 1;
+  }
+  const target = parseConnectCode(code);
+  if (!target) {
+    console.error("接続コードの形が違います（https://…/#… の全体を貼ってください）");
+    return 1;
+  }
+  saveProgressTarget(dataDir, target);
+  console.log(`${target.url} に進み具合を送ります。${restart}`);
+  return 0;
 }
 
 async function setTunnelTokenCmd(fromStdin: boolean): Promise<number> {
