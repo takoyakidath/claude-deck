@@ -185,13 +185,15 @@ export async function cloneProject(root: string, input: string): Promise<Project
   return projectFromId(root, `${parsed.host}/${parsed.owner}/${parsed.repo}`)!;
 }
 
-/**
- * Best effort: Claude Code keeps conversations in ~/.claude/projects/<path with non-alphanumerics as ->.
- * Used only to pick the default of "続きから / 新しく".
- */
-export function hasClaudeHistory(projectPath: string): boolean {
+/** Claude Code keeps conversations in ~/.claude/projects/<path with non-alphanumerics as ->. */
+export function claudeHistoryDir(projectPath: string): string {
   const configDir = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
-  const dir = path.join(configDir, "projects", path.resolve(projectPath).replace(/[^A-Za-z0-9]/g, "-"));
+  return path.join(configDir, "projects", path.resolve(projectPath).replace(/[^A-Za-z0-9]/g, "-"));
+}
+
+/** Best effort. Used only to pick the default of "続きから / 新しく". */
+export function hasClaudeHistory(projectPath: string): boolean {
+  const dir = claudeHistoryDir(projectPath);
   try {
     return fs.readdirSync(dir).some((f) => f.endsWith(".jsonl"));
   } catch {

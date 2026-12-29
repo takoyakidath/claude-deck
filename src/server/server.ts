@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readConversation } from "./transcript.ts";
 import { loadProgressTarget, ProgressReporter } from "./progress.ts";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -729,6 +730,16 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       if (!(await tmux.hasSession(name))) return send(res, 404, { error: "セッションがありません" });
       if (sub === "" && method === "GET") {
         return send(res, 200, { session: name, ...store.get(name) });
+      }
+      if (sub === "/conversation" && method === "GET") {
+        const id = store.projectOf(name);
+        const proj = id ? projectFromId(cfg.ghqRoot, id) : null;
+        const before = Number(url.searchParams.get("before") ?? NaN);
+        const found =
+          proj && store.agentOf(proj.id) === "claude"
+            ? readConversation(proj.path, url.searchParams.get("file") ?? undefined, Number.isSafeInteger(before) && before > 0 ? before : undefined)
+            : null;
+        return send(res, 200, found ?? { items: [], before: null, file: "" });
       }
       if (sub === "/history" && method === "GET") {
         const lines = Math.min(20000, Math.max(50, Number(url.searchParams.get("lines") ?? 3000)));
