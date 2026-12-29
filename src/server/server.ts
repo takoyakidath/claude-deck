@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadProgressTarget, ProgressReporter } from "./progress.ts";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import * as pty from "node-pty";
@@ -900,6 +901,12 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
   baseUrl = `http://${hookHost.includes(":") ? `[${hookHost}]` : hookHost}:${actualPort}`;
   log(`listening on http://${cfg.host}:${actualPort}`);
   schedulePoll();
+  const ideas = loadProgressTarget(cfg.dataDir);
+  const progress = ideas && new ProgressReporter(ideas, () => store.progress(), log);
+  if (progress) {
+    log(`企画サイトへ状態を送ります: ${ideas.url}`);
+    progress.start();
+  }
 
   return {
     server,
@@ -908,6 +915,7 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       stopped = true;
       clearTimeout(pollTimer);
       clearInterval(heartbeat);
+      progress?.stop();
       for (const c of wss.clients) c.terminate();
       await browser?.stop();
       await new Promise<void>((r) => server.close(() => r()));

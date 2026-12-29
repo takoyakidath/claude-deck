@@ -231,6 +231,16 @@ export class StateStore {
     return next;
   }
 
+  /** Live sessions opened for a github.com project, for the idea-manager site. */
+  progress(): { repo: string; state: SessionState; since: number }[] {
+    const out = [];
+    for (const [session, st] of this.statuses) {
+      const m = this.persisted.known[session]?.match(/^github\.com\/([^/]+\/[^/]+)$/);
+      if (m) out.push({ repo: m[1], state: this.asking.has(session) ? ("waiting_permission" as const) : st.state, since: st.since });
+    }
+    return out.sort((a, b) => (a.repo < b.repo ? -1 : 1));
+  }
+
   get(session: string): SessionStatus {
     return this.statuses.get(session) ?? { state: "none", source: "tmux", since: 0, attached: 0 };
   }
