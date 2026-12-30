@@ -266,6 +266,17 @@ test("the usage limit gets its own message, not 入力待ち, and shows on the s
   assert.equal(after.limit, null);
 });
 
+test("work started from the idea app sends a notification that opens the project, only when asked", async () => {
+  const start = (repo, extra) => req("/api/projects", { method: "POST", body: { kind: "plan", owner: "tester", repo, plan: "x", github: false, ...extra } });
+  const opened = (from) => received.slice(from).map((r) => decrypt(r.body)).filter((p) => p.body.startsWith("作り始めました"));
+  const before = received.length;
+  assert.equal((await start("quiet", {})).status, 200);
+  const r = await start("omikuji", { notify: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  for (let i = 0; i < 50 && !opened(before).length; i++) await new Promise((ok) => setTimeout(ok, 100));
+  assert.deepEqual(opened(before).map((p) => [p.title, p.url]), [["omikuji", `/#/p/${encodeURIComponent(r.data.project.id)}`]]);
+});
+
 test("a subscription the push service says is gone is dropped", async () => {
   pushStatus = 410;
   assert.equal((await req("/api/push/test", { method: "POST", body: { endpoint } })).status, 502);

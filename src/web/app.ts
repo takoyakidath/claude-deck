@@ -631,7 +631,7 @@ function showStart(params: URLSearchParams): void {
           try {
             const r = await api<{ project: ProjectView }>("/api/projects", {
               method: "POST",
-              body: { kind: "plan", owner: owner.value.trim(), repo: repo.value.trim(), plan: plan.value, github: github.checked },
+              body: { kind: "plan", owner: owner.value.trim(), repo: repo.value.trim(), plan: plan.value, github: github.checked, notify: Boolean(back) },
             });
             if (back) return location.replace(`${back}/?started=${encodeURIComponent(repo.value.trim())}`);
             s.close();
@@ -648,7 +648,7 @@ function showStart(params: URLSearchParams): void {
       h("label", { class: "check" }, github, "GitHub に非公開リポジトリも作る"),
       h("label", {}, "企画書（内容を確かめてください）", plan),
       note,
-      back && h("p", { class: "muted small" }, `始まったら ${new URL(back).host} に戻ります。`),
+      back && h("p", { class: "muted small" }, `始まったら ${new URL(back).host} に戻り、通知が届きます。通知を押すと claude-deck のアプリでこのプロジェクトが開きます。`),
       button,
       back && h("a", { href: back }, "作らずに戻る"),
     ),
