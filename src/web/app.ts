@@ -594,15 +594,27 @@ function showNewSheet(): void {
   void loadRepos();
 }
 
+/** Where "#/start" returns to. Only the origin of the link is used, so it cannot carry a script or a path. */
+function backOrigin(value: string | null): string | null {
+  try {
+    const u = new URL(value ?? "");
+    return u.protocol === "https:" || u.protocol === "http:" ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * "#/start?repo=…&plan=…": opened from the idea-manager site. Only fills in the form; nothing is
- * made until the button is pressed, because any page can link here.
+ * "#/start?repo=…&plan=…&back=…": opened from the idea-manager site. Only fills in the form; nothing is
+ * made until the button is pressed, because any page can link here. With `back`, the idea-manager app
+ * opened this in its own window and gets it back once the work has started.
  */
 function showStart(params: URLSearchParams): void {
   const owner = h("input", { value: me?.defaultOwner ?? "", required: true, autocapitalize: "off" });
   const repo = h("input", { value: params.get("repo") ?? "", required: true, autocapitalize: "off" });
   const plan = h("textarea", { rows: "12", required: true });
   plan.value = params.get("plan") ?? "";
+  const back = backOrigin(params.get("back"));
   const github = h("input", { type: "checkbox", checked: true });
   const button = h("button", { type: "submit", class: "primary" }, "作り始める");
   const note = h("p", { class: "muted small" }, "企画書を KIKAKU.md として置き、Claude に読ませて始めます。まだ push はしません。");
@@ -619,8 +631,9 @@ function showStart(params: URLSearchParams): void {
           try {
             const r = await api<{ project: ProjectView }>("/api/projects", {
               method: "POST",
-              body: { kind: "plan", owner: owner.value.trim(), repo: repo.value.trim(), plan: plan.value, github: github.checked },
+              body: { kind: "plan", owner: owner.value.trim(), repo: repo.value.trim(), plan: plan.value, github: github.checked, notify: Boolean(back) },
             });
+            if (back) return location.replace(`${back}/?started=${encodeURIComponent(repo.value.trim())}`);
             s.close();
             location.hash = `#/p/${encodeURIComponent(r.project.id)}`;
           } catch (ex) {
@@ -635,7 +648,9 @@ function showStart(params: URLSearchParams): void {
       h("label", { class: "check" }, github, "GitHub に非公開リポジトリも作る"),
       h("label", {}, "企画書（内容を確かめてください）", plan),
       note,
+      back && h("p", { class: "muted small" }, `始まったら ${new URL(back).host} に戻り、通知が届きます。通知を押すと claude-deck のアプリでこのプロジェクトが開きます。`),
       button,
+      back && h("a", { href: back }, "作らずに戻る"),
     ),
   );
 }

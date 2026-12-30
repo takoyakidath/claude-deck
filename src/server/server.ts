@@ -601,6 +601,12 @@ export async function startServer(cfg: Config, secrets: Secrets, opts: ServerOpt
       }
       log(`created project ${proj.id}`);
       const session = await ensureSession(proj, "new", "claude", prompt);
+      // On an iPhone a link cannot open the home-screen app, but tapping a notification does.
+      if (body.kind === "plan" && body.notify === true && push.count() > 0) {
+        void push
+          .send({ title: proj.id.split("/").pop() ?? proj.id, body: "作り始めました。押すと開きます", tag: `deck-${session}`, url: `/#/p/${encodeURIComponent(proj.id)}` })
+          .catch((e) => log(`push failed: ${(e as Error).message}`));
+      }
       return send(res, 200, { project: projectView(proj), session });
     }
 
