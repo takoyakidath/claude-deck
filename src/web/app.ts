@@ -66,6 +66,29 @@ const app = document.getElementById("app")!;
 
 // ---------- API ----------
 class AuthError extends Error {}
+/** The PC did not answer: the phone is offline, or Cloudflare answered in its place. */
+class ConnectionError extends Error {}
+
+/**
+ * The answer's body. claude-deck itself sends JSON or plain text; an HTML error is a page from
+ * something in between (Cloudflare), which must not be shown as a message.
+ */
+async function readBody(res: Response): Promise<unknown> {
+  const ct = res.headers.get("content-type") ?? "";
+  if (!res.ok && !ct.includes("json") && !ct.includes("text/plain")) throw connectionError(res.status);
+  try {
+    return ct.includes("json") ? await res.json() : await res.text();
+  } catch {
+    throw connectionError();
+  }
+}
+
+function connectionError(status = 0): Error {
+  if (status >= 500) return new ConnectionError(`PCにつながりません。PCとclaude-deckが動いているか確かめてください（${status}）`);
+  if (status === 413) return new Error("ファイルが大きすぎて送れません（413）");
+  if (status) return new Error(`途中で止められました。少し待ってからやり直してください（${status}）`);
+  return new ConnectionError("通信できませんでした。電波を確かめてください");
+}
 
 /** After this long in the background, sockets are reopened rather than trusted. */
 const AWAY_RECONNECT_MS = 15_000;
@@ -92,14 +115,15 @@ async function api<T>(path: string, opts: { method?: string; body?: unknown } = 
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     credentials: "same-origin",
     redirect: "manual",
+  }).catch(() => {
+    throw connectionError();
   });
   if (res.type === "opaqueredirect") {
     accessLoginExpired();
     throw new Error("ログインし直しています");
   }
   if (res.status === 401 && path !== "/api/login") throw new AuthError();
-  const ct = res.headers.get("content-type") ?? "";
-  const data = ct.includes("json") ? await res.json() : await res.text();
+  const data = await readBody(res);
   if (!res.ok) throw new Error((data as { error?: string }).error ?? String(data));
   return data as T;
 }
@@ -136,6 +160,24 @@ let me: { defaultOwner: string; defaultHost: string; ghqRoot: string; docker?: b
 let currentSession: string | null = null;
 const listeners = new Set<() => void>();
 let pollTimer: number | undefined;
+let disconnected = false;
+
+/** Polls every few seconds, so a lost connection is told once, and once more when it is back. */
+function pollProjects(): void {
+  refreshProjects().then(
+    () => {
+      if (disconnected) toast("つながりました");
+      disconnected = false;
+    },
+    (e) => {
+      if (e instanceof ConnectionError) {
+        if (disconnected) return;
+        disconnected = true;
+      }
+      handleError(e);
+    },
+  );
+}
 
 async function refreshProjects(): Promise<void> {
   const prev = new Map(projects.map((p) => [p.session, p.state]));
@@ -156,7 +198,7 @@ function startPolling(): void {
   stopPolling();
   const tick = () => {
     if (document.visibilityState !== "visible") return;
-    refreshProjects().catch(handleError);
+    pollProjects();
     if (Date.now() - usageFetchedAt > 60_000) void refreshUsage();
   };
   tick();
@@ -168,7 +210,7 @@ function stopPolling(): void {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && pollTimer) {
-    refreshProjects().catch(handleError);
+    pollProjects();
     void refreshUsage();
   }
 });
@@ -1255,8 +1297,10 @@ function showTerminal(projectId: string): void {
           headers: { "Content-Type": blob.type },
           body: blob,
           credentials: "same-origin",
+        }).catch(() => {
+          throw connectionError();
         });
-        const data = (await res.json()) as { path?: string; error?: string };
+        const data = (await readBody(res)) as { path?: string; error?: string };
         if (!res.ok || !data.path) throw new Error(data.error ?? "送れませんでした");
         paths.push(data.path);
       } catch (e) {
@@ -2489,6 +2533,7 @@ async function boot(): Promise<void> {
   } catch (e) {
     if (e instanceof AuthError) return showLogin();
     toast((e as Error).message, "error");
+    if (e instanceof ConnectionError) setTimeout(() => void boot(), 5000);
     return;
   }
   window.onhashchange = route;
